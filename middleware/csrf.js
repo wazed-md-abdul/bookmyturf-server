@@ -3,6 +3,14 @@ import { AUTH_COOKIE_NAME } from '../utils/jwt.js';
 
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 
+// External payment gateway callbacks cannot send our site's Origin header.
+// They are verified server-to-server with SSLCommerz's validation API instead.
+const CSRF_EXEMPT_PATHS = new Set([
+  '/payments/success',
+  '/payments/fail',
+  '/payments/ipn',
+]);
+
 function extractOrigin(urlString) {
   try {
     return new URL(urlString).origin;
@@ -14,10 +22,9 @@ function extractOrigin(urlString) {
 /**
  * CSRF protection via Origin / Referer check.
  * Rejects state-changing requests coming from an unexpected website.
- * (Payment gateway callbacks will bypass this when added in Step 4.)
  */
 export function csrfProtection(req, res, next) {
-  if (SAFE_METHODS.has(req.method)) {
+  if (SAFE_METHODS.has(req.method) || CSRF_EXEMPT_PATHS.has(req.path)) {
     return next();
   }
 

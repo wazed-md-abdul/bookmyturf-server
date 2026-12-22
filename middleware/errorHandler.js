@@ -32,6 +32,10 @@ export function errorHandler(err, req, res, next) {
     return res.status(400).json({ error: 'Referenced record does not exist.' });
   }
 
+  if (err.code === '23001') {
+    return res.status(409).json({ error: 'Cannot delete a record that is still in use.' });
+  }
+
   if (!env.IS_PRODUCTION) {
     console.error('Unhandled error:', err);
   } else {

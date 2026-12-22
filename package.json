@@ -7,7 +7,9 @@
   "scripts": {
     "dev": "node --watch server.js",
     "start": "node server.js",
-    "db:init": "node db/init.js"
+    "db:init": "node db/init.js",
+    "db:seed": "node db/seed.js",
+    "db:seed:sample": "node db/seed.js --sample"
   },
   "engines": {
     "node": ">=20"
