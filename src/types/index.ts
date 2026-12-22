@@ -1,0 +1,166 @@
+export const USER_ROLES = ['player', 'owner', 'admin'] as const;
+export type Role = (typeof USER_ROLES)[number];
+
+export const BOOKING_STATUSES = [
+  'Pending',
+  'Paid',
+  'Approved',
+  'Completed',
+  'Cancelled',
+] as const;
+export type BookingStatus = (typeof BOOKING_STATUSES)[number];
+
+export const SORT_KEYS = [
+  'newest',
+  'price_asc',
+  'price_desc',
+  'name_asc',
+  'name_desc',
+] as const;
+export type TurfSortKey = (typeof SORT_KEYS)[number];
+
+export interface UserRow {
+  id: number;
+  name: string;
+  email: string;
+  password_hash: string | null;
+  google_id: string | null;
+  role: Role;
+  is_blocked: boolean;
+  created_at: Date;
+}
+
+export interface SafeUser {
+  id: number;
+  name: string;
+  email: string;
+  role: Role;
+  is_blocked: boolean;
+  created_at: Date;
+}
+
+export interface AuthTokenPayload {
+  sub: number;
+  role: Role;
+  iat?: number;
+  exp?: number;
+}
+
+export interface TurfRow {
+  id: number;
+  owner_id: number;
+  owner_name?: string;
+  name: string;
+  area: string;
+  size: string;
+  price_per_hour: string | number;
+  open_hour: number;
+  close_hour: number;
+  description: string;
+  image_url: string | null;
+  created_at: Date;
+}
+
+export interface TurfDTO {
+  id: number;
+  owner_id: number;
+  owner_name?: string;
+  name: string;
+  area: string;
+  size: string;
+  price_per_hour: number;
+  open_hour: number;
+  close_hour: number;
+  description: string;
+  image_url: string | null;
+  created_at: Date;
+}
+
+export interface TurfSlot {
+  hour: number;
+  label: string;
+  price: number;
+  available: boolean;
+  status: BookingStatus | null;
+}
+
+export interface BookingRow {
+  id: number;
+  turf_id: number;
+  player_id: number;
+  date: string | Date;
+  hour: number;
+  amount: string | number;
+  status: BookingStatus;
+  created_at: Date;
+  turf_name?: string;
+  turf_area?: string;
+  turf_size?: string;
+  turf_image_url?: string | null;
+  player_name?: string;
+  player_email?: string;
+  payment_status?: string | null;
+  payment_tran_id?: string | null;
+}
+
+export interface BookingDTO extends Omit<BookingRow, 'date' | 'amount'> {
+  date: string;
+  amount: number;
+}
+
+export interface PaymentRow {
+  id: number;
+  booking_id: number;
+  player_id: number;
+  tran_id: string;
+  val_id: string | null;
+  amount: string | number;
+  status: string;
+  created_at: Date;
+  player_name?: string;
+  player_email?: string;
+  booking_date?: string;
+  booking_hour?: number;
+  booking_status?: BookingStatus;
+  turf_name?: string;
+}
+
+export interface PaymentDTO extends Omit<PaymentRow, 'amount'> {
+  amount: number;
+}
+
+export interface OwnerStats {
+  totalTurfs: number;
+  totalBookings: number;
+  pendingApprovals: number;
+  approvedBookings: number;
+  completedBookings: number;
+  cancelledBookings: number;
+  revenue: number;
+}
+
+export interface AdminStats {
+  totalUsers: number;
+  totalPlayers: number;
+  totalOwners: number;
+  blockedUsers: number;
+  totalTurfs: number;
+  totalBookings: number;
+  activeBookings: number;
+  completedBookings: number;
+  totalPayments: number;
+  paidPayments: number;
+  totalRevenue: number;
+}
+
+export interface ValidationDetail {
+  field: string;
+  message: string;
+}
+
+export interface PgError extends Error {
+  code?: string;
+  type?: string;
+  status?: number;
+  statusCode?: number;
+}

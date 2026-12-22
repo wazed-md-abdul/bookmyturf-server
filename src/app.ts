@@ -1,4 +1,4 @@
-import express from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import cors from 'cors';
 import cookieParser from 'cookie-parser';
 import { env } from './config/env.js';
@@ -23,9 +23,10 @@ app.use(
     origin(origin, callback) {
       // Allow requests with no Origin header (e.g. curl, server-to-server health checks)
       if (!origin || origin === env.CLIENT_URL) {
-        return callback(null, true);
+        callback(null, true);
+        return;
       }
-      return callback(new Error('Not allowed by CORS'));
+      callback(new Error('Not allowed by CORS'));
     },
     credentials: true,
   })
@@ -37,12 +38,12 @@ app.use(cookieParser());
 app.use(csrfProtection);
 
 // Simple health check that also verifies PostgreSQL is reachable
-app.get('/health', async (req, res, next) => {
+app.get('/health', async (_req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
     await query('SELECT 1');
-    return res.json({ status: 'ok', database: 'connected' });
+    res.json({ status: 'ok', database: 'connected' });
   } catch (err) {
-    return next(err);
+    next(err);
   }
 });
 

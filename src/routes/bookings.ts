@@ -1,13 +1,16 @@
-import { Router } from 'express';
+import { Router, type NextFunction, type Request, type Response } from 'express';
 import { z } from 'zod';
 import { query } from '../db/index.js';
 import { verifyToken } from '../middleware/auth.js';
+import { isPgErrorWithCode } from '../middleware/errorHandler.js';
+import { BOOKING_STATUSES, type BookingRow, type BookingStatus } from '../types/index.js';
 import {
   expirePendingBookings,
   formatBookingRow,
   isValidCalendarDate,
   parsePositiveIntId,
 } from '../utils/bookings.js';
+import { formatZodError } from '../utils/validation.js';
 
 const router = Router();
 
@@ -20,33 +23,38 @@ const createBookingSchema = z.object({
 });
 
 const updateBookingStatusSchema = z.object({
-  status: z.enum(['Pending', 'Paid', 'Approved', 'Completed', 'Cancelled']),
+  status: z.enum(BOOKING_STATUSES),
 });
 
-function formatZodError(error) {
-  return error.issues.map((issue) => ({
-    field: issue.path.join('.'),
-    message: issue.message,
-  }));
-}
-
 // POST /bookings — player reserves a slot (starts as Pending for 10 minutes)
-router.post('/', verifyToken, async (req, res, next) => {
+router.post('/', verifyToken, async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  if (!req.user) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+
   const parsed = createBookingSchema.safeParse(req.body);
   if (!parsed.success) {
-    return res.status(400).json({
+    res.status(400).json({
       error: 'Validation failed.',
       details: formatZodError(parsed.error),
     });
+    return;
   }
 
   const { turf_id, date, hour } = parsed.data;
 
   try {
-    // Release any expired unpaid Pending holds before inserting
     await expirePendingBookings();
 
-    const turfResult = await query(
+    const turfResult = await query<{
+      id: number;
+      name: string;
+      area: string;
+      price_per_hour: string;
+      open_hour: number;
+      close_hour: number;
+    }>(
       `SELECT id, name, area, price_per_hour, open_hour, close_hour
        FROM turfs
        WHERE id = $1`,
@@ -55,49 +63,63 @@ router.post('/', verifyToken, async (req, res, next) => {
 
     const turf = turfResult.rows[0];
     if (!turf) {
-      return res.status(404).json({ error: 'Turf not found.' });
+      res.status(404).json({ error: 'Turf not found.' });
+      return;
     }
 
     if (hour < turf.open_hour || hour >= turf.close_hour) {
-      return res.status(400).json({
+      res.status(400).json({
         error: `Selected hour is outside opening hours (${turf.open_hour}:00 - ${turf.close_hour}:00).`,
       });
+      return;
     }
 
     // Price is always calculated on the server from the turf record
     const amount = Number(turf.price_per_hour);
 
-    const insertResult = await query(
+    const insertResult = await query<BookingRow>(
       `INSERT INTO bookings (turf_id, player_id, date, hour, amount, status)
        VALUES ($1, $2, $3, $4, $5, 'Pending')
        RETURNING id, turf_id, player_id, date::text AS date, hour, amount, status, created_at`,
       [turf_id, req.user.id, date, hour, amount]
     );
 
-    return res.status(201).json({
+    const inserted = insertResult.rows[0];
+    if (!inserted) {
+      res.status(500).json({ error: 'Failed to create booking.' });
+      return;
+    }
+
+    res.status(201).json({
       booking: {
-        ...formatBookingRow(insertResult.rows[0]),
+        ...formatBookingRow(inserted),
         turf_name: turf.name,
         turf_area: turf.area,
       },
     });
   } catch (err) {
     // Partial unique index one_active_booking prevents double booking
-    if (err.code === '23505') {
-      return res.status(409).json({
+    if (isPgErrorWithCode(err, '23505')) {
+      res.status(409).json({
         error: 'This slot is already booked. Please choose another time.',
       });
+      return;
     }
-    return next(err);
+    next(err);
   }
 });
 
 // GET /bookings/mine — player's own bookings
-router.get('/mine', verifyToken, async (req, res, next) => {
+router.get('/mine', verifyToken, async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  if (!req.user) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+
   try {
     await expirePendingBookings();
 
-    const result = await query(
+    const result = await query<BookingRow>(
       `SELECT b.id, b.turf_id, b.player_id, b.date::text AS date, b.hour,
               b.amount, b.status, b.created_at,
               t.name AS turf_name, t.area AS turf_area, t.size AS turf_size,
@@ -117,47 +139,62 @@ router.get('/mine', verifyToken, async (req, res, next) => {
       [req.user.id]
     );
 
-    return res.json({
+    res.json({
       bookings: result.rows.map(formatBookingRow),
     });
   } catch (err) {
-    return next(err);
+    next(err);
   }
 });
 
 // PATCH /bookings/:id — status transitions with strict role & ownership checks
-router.patch('/:id', verifyToken, async (req, res, next) => {
+router.patch('/:id', verifyToken, async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  if (!req.user) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+
   const bookingId = parsePositiveIntId(req.params.id);
   if (!bookingId) {
-    return res.status(400).json({ error: 'Invalid booking ID.' });
+    res.status(400).json({ error: 'Invalid booking ID.' });
+    return;
   }
 
   const parsed = updateBookingStatusSchema.safeParse(req.body);
   if (!parsed.success) {
-    return res.status(400).json({
+    res.status(400).json({
       error: 'Validation failed.',
       details: formatZodError(parsed.error),
     });
+    return;
   }
 
-  const nextStatus = parsed.data.status;
+  const nextStatus: BookingStatus = parsed.data.status;
 
   if (nextStatus === 'Paid') {
-    return res.status(403).json({
+    res.status(403).json({
       error: 'Only the server can mark a booking as Paid after verifying payment.',
     });
+    return;
   }
 
   if (nextStatus === 'Pending') {
-    return res.status(400).json({
+    res.status(400).json({
       error: 'Cannot move a booking back to Pending.',
     });
+    return;
   }
 
   try {
     await expirePendingBookings();
 
-    const result = await query(
+    const result = await query<{
+      id: number;
+      turf_id: number;
+      player_id: number;
+      status: BookingStatus;
+      owner_id: number;
+    }>(
       `SELECT b.id, b.turf_id, b.player_id, b.status, t.owner_id
        FROM bookings b
        JOIN turfs t ON t.id = b.turf_id
@@ -167,49 +204,56 @@ router.patch('/:id', verifyToken, async (req, res, next) => {
 
     const booking = result.rows[0];
     if (!booking) {
-      return res.status(404).json({ error: 'Booking not found.' });
+      res.status(404).json({ error: 'Booking not found.' });
+      return;
     }
 
     if (nextStatus === 'Approved') {
       if (booking.owner_id !== req.user.id) {
-        return res.status(403).json({
+        res.status(403).json({
           error: 'Forbidden: only the turf owner can approve this booking.',
         });
+        return;
       }
       if (booking.status !== 'Paid') {
-        return res.status(409).json({
+        res.status(409).json({
           error: 'Only Paid bookings can be approved.',
         });
+        return;
       }
     }
 
     if (nextStatus === 'Completed') {
       if (booking.owner_id !== req.user.id) {
-        return res.status(403).json({
+        res.status(403).json({
           error: 'Forbidden: only the turf owner can complete this booking.',
         });
+        return;
       }
       if (booking.status !== 'Approved') {
-        return res.status(409).json({
+        res.status(409).json({
           error: 'Only Approved bookings can be marked as completed.',
         });
+        return;
       }
     }
 
     if (nextStatus === 'Cancelled') {
       if (booking.player_id !== req.user.id) {
-        return res.status(403).json({
+        res.status(403).json({
           error: 'Forbidden: players can only cancel their own bookings.',
         });
+        return;
       }
-      if (!['Pending', 'Paid', 'Approved'].includes(booking.status)) {
-        return res.status(409).json({
+      if (!(['Pending', 'Paid', 'Approved'] as BookingStatus[]).includes(booking.status)) {
+        res.status(409).json({
           error: `Cannot cancel a booking with status "${booking.status}".`,
         });
+        return;
       }
     }
 
-    const updated = await query(
+    const updated = await query<BookingRow>(
       `UPDATE bookings
        SET status = $1
        WHERE id = $2
@@ -217,23 +261,35 @@ router.patch('/:id', verifyToken, async (req, res, next) => {
       [nextStatus, bookingId]
     );
 
-    return res.json({ booking: formatBookingRow(updated.rows[0]) });
+    const updatedRow = updated.rows[0];
+    if (!updatedRow) {
+      res.status(404).json({ error: 'Booking not found.' });
+      return;
+    }
+
+    res.json({ booking: formatBookingRow(updatedRow) });
   } catch (err) {
-    return next(err);
+    next(err);
   }
 });
 
 // DELETE /bookings/:id — cancels player's own booking (keeps record for payment history)
-router.delete('/:id', verifyToken, async (req, res, next) => {
+router.delete('/:id', verifyToken, async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  if (!req.user) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+
   const bookingId = parsePositiveIntId(req.params.id);
   if (!bookingId) {
-    return res.status(400).json({ error: 'Invalid booking ID.' });
+    res.status(400).json({ error: 'Invalid booking ID.' });
+    return;
   }
 
   try {
     await expirePendingBookings();
 
-    const result = await query(
+    const result = await query<{ id: number; player_id: number; status: BookingStatus }>(
       `SELECT id, player_id, status
        FROM bookings
        WHERE id = $1`,
@@ -242,22 +298,25 @@ router.delete('/:id', verifyToken, async (req, res, next) => {
 
     const booking = result.rows[0];
     if (!booking) {
-      return res.status(404).json({ error: 'Booking not found.' });
+      res.status(404).json({ error: 'Booking not found.' });
+      return;
     }
 
     if (booking.player_id !== req.user.id) {
-      return res.status(403).json({
+      res.status(403).json({
         error: 'Forbidden: you can only cancel your own bookings.',
       });
+      return;
     }
 
-    if (!['Pending', 'Paid', 'Approved'].includes(booking.status)) {
-      return res.status(409).json({
+    if (!(['Pending', 'Paid', 'Approved'] as BookingStatus[]).includes(booking.status)) {
+      res.status(409).json({
         error: `Cannot cancel a booking with status "${booking.status}".`,
       });
+      return;
     }
 
-    const updated = await query(
+    const updated = await query<BookingRow>(
       `UPDATE bookings
        SET status = 'Cancelled'
        WHERE id = $1
@@ -265,12 +324,18 @@ router.delete('/:id', verifyToken, async (req, res, next) => {
       [bookingId]
     );
 
-    return res.json({
+    const updatedRow = updated.rows[0];
+    if (!updatedRow) {
+      res.status(404).json({ error: 'Booking not found.' });
+      return;
+    }
+
+    res.json({
       message: 'Booking cancelled successfully.',
-      booking: formatBookingRow(updated.rows[0]),
+      booking: formatBookingRow(updatedRow),
     });
   } catch (err) {
-    return next(err);
+    next(err);
   }
 });
 

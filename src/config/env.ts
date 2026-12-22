@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import { z } from 'zod';
+import { formatZodError } from '../utils/validation.js';
 
 const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),
@@ -26,19 +27,34 @@ const parsed = envSchema.safeParse(process.env);
 
 if (!parsed.success) {
   console.error('Invalid environment variables:');
-  for (const issue of parsed.error.issues) {
-    console.error(`  - ${issue.path.join('.')}: ${issue.message}`);
+  for (const detail of formatZodError(parsed.error)) {
+    console.error(`  - ${detail.field}: ${detail.message}`);
   }
   process.exit(1);
 }
 
-// Store normalized origins without trailing slash for exact CORS / CSRF checks
 const normalizedClientUrl = new URL(parsed.data.CLIENT_URL).origin;
 const normalizedServerUrl = parsed.data.SERVER_URL
   ? new URL(parsed.data.SERVER_URL).origin
   : `http://localhost:${parsed.data.PORT}`;
 
-export const env = {
+export interface AppEnv {
+  NODE_ENV: 'development' | 'production' | 'test';
+  PORT: number;
+  CLIENT_URL: string;
+  SERVER_URL: string;
+  DATABASE_URL: string;
+  DATABASE_SSL: boolean;
+  JWT_SECRET: string;
+  JWT_EXPIRES_IN: string;
+  GOOGLE_CLIENT_ID: string;
+  SSLCOMMERZ_STORE_ID: string;
+  SSLCOMMERZ_STORE_PASSWD: string;
+  SSLCOMMERZ_IS_LIVE: boolean;
+  IS_PRODUCTION: boolean;
+}
+
+export const env: AppEnv = {
   ...parsed.data,
   CLIENT_URL: normalizedClientUrl,
   SERVER_URL: normalizedServerUrl,

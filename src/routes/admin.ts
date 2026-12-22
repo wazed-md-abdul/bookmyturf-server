@@ -1,15 +1,24 @@
-import { Router } from 'express';
+import { Router, type NextFunction, type Request, type Response } from 'express';
 import { z } from 'zod';
 import { query } from '../db/index.js';
 import { verifyRole, verifyToken } from '../middleware/auth.js';
+import {
+  USER_ROLES,
+  type AdminStats,
+  type PaymentDTO,
+  type PaymentRow,
+  type Role,
+  type SafeUser,
+} from '../types/index.js';
 import { expirePendingBookings, parsePositiveIntId } from '../utils/bookings.js';
 import { toSafeUser } from '../utils/jwt.js';
+import { formatZodError } from '../utils/validation.js';
 
 const router = Router();
 
 const updateUserSchema = z
   .object({
-    role: z.enum(['player', 'owner', 'admin']).optional(),
+    role: z.enum(USER_ROLES).optional(),
     is_blocked: z.boolean().optional(),
   })
   .refine((data) => data.role !== undefined || data.is_blocked !== undefined, {
@@ -20,32 +29,35 @@ const updateUserSchema = z
 router.use(verifyToken, verifyRole('admin'));
 
 // GET /admin/users?search=&role=
-router.get('/users', async (req, res, next) => {
+router.get('/users', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   const search = typeof req.query.search === 'string' ? req.query.search.trim().slice(0, 100) : '';
-  const role = typeof req.query.role === 'string' ? req.query.role.trim() : '';
+  const rawRole = typeof req.query.role === 'string' ? req.query.role.trim() : '';
 
-  if (role && !['player', 'owner', 'admin'].includes(role)) {
-    return res.status(400).json({ error: 'Invalid role filter.' });
+  if (rawRole && !(USER_ROLES as readonly string[]).includes(rawRole)) {
+    res.status(400).json({ error: 'Invalid role filter.' });
+    return;
   }
 
-  const conditions = [];
-  const params = [];
+  const conditions: string[] = [];
+  const params: unknown[] = [];
 
   if (search) {
     const escaped = search.replace(/[\\%_]/g, '\\$&');
     params.push(`%${escaped}%`);
-    conditions.push(`(name ILIKE $${params.length} ESCAPE '\\' OR email ILIKE $${params.length} ESCAPE '\\')`);
+    conditions.push(
+      `(name ILIKE $${params.length} ESCAPE '\\' OR email ILIKE $${params.length} ESCAPE '\\')`
+    );
   }
 
-  if (role) {
-    params.push(role);
+  if (rawRole) {
+    params.push(rawRole as Role);
     conditions.push(`role = $${params.length}`);
   }
 
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
   try {
-    const result = await query(
+    const result = await query<SafeUser>(
       `SELECT id, name, email, role, is_blocked, created_at
        FROM users
        ${whereClause}
@@ -53,41 +65,47 @@ router.get('/users', async (req, res, next) => {
       params
     );
 
-    return res.json({ users: result.rows.map(toSafeUser) });
+    res.json({ users: result.rows.map(toSafeUser) });
   } catch (err) {
-    return next(err);
+    next(err);
   }
 });
 
 // PATCH /admin/users/:id — change role or block/unblock user
-router.patch('/users/:id', async (req, res, next) => {
+router.patch('/users/:id', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  if (!req.user) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+
   const userId = parsePositiveIntId(req.params.id);
   if (!userId) {
-    return res.status(400).json({ error: 'Invalid user ID.' });
+    res.status(400).json({ error: 'Invalid user ID.' });
+    return;
   }
 
   const parsed = updateUserSchema.safeParse(req.body);
   if (!parsed.success) {
-    return res.status(400).json({
+    res.status(400).json({
       error: 'Validation failed.',
-      details: parsed.error.issues.map((i) => ({
-        field: i.path.join('.'),
-        message: i.message,
-      })),
+      details: formatZodError(parsed.error),
     });
+    return;
   }
 
   if (userId === req.user.id) {
     if (parsed.data.is_blocked === true) {
-      return res.status(400).json({ error: 'You cannot block your own admin account.' });
+      res.status(400).json({ error: 'You cannot block your own admin account.' });
+      return;
     }
     if (parsed.data.role && parsed.data.role !== 'admin') {
-      return res.status(400).json({ error: 'You cannot remove your own admin role.' });
+      res.status(400).json({ error: 'You cannot remove your own admin role.' });
+      return;
     }
   }
 
-  const updates = [];
-  const params = [];
+  const updates: string[] = [];
+  const params: unknown[] = [];
 
   if (parsed.data.role !== undefined) {
     params.push(parsed.data.role);
@@ -102,7 +120,7 @@ router.patch('/users/:id', async (req, res, next) => {
   params.push(userId);
 
   try {
-    const result = await query(
+    const result = await query<SafeUser>(
       `UPDATE users
        SET ${updates.join(', ')}
        WHERE id = $${params.length}
@@ -110,20 +128,22 @@ router.patch('/users/:id', async (req, res, next) => {
       params
     );
 
-    if (result.rows.length === 0) {
-      return res.status(404).json({ error: 'User not found.' });
+    const updatedUser = result.rows[0];
+    if (!updatedUser) {
+      res.status(404).json({ error: 'User not found.' });
+      return;
     }
 
-    return res.json({ user: toSafeUser(result.rows[0]) });
+    res.json({ user: toSafeUser(updatedUser) });
   } catch (err) {
-    return next(err);
+    next(err);
   }
 });
 
 // GET /admin/payments
-router.get('/payments', async (req, res, next) => {
+router.get('/payments', async (_req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
-    const result = await query(
+    const result = await query<PaymentRow>(
       `SELECT p.id, p.booking_id, p.player_id, p.tran_id, p.val_id,
               p.amount, p.status, p.created_at,
               u.name AS player_name, u.email AS player_email,
@@ -136,23 +156,28 @@ router.get('/payments', async (req, res, next) => {
        ORDER BY p.created_at DESC, p.id DESC`
     );
 
-    return res.json({
-      payments: result.rows.map((row) => ({
-        ...row,
-        amount: Number(row.amount),
-      })),
-    });
+    const payments: PaymentDTO[] = result.rows.map((row) => ({
+      ...row,
+      amount: Number(row.amount),
+    }));
+
+    res.json({ payments });
   } catch (err) {
-    return next(err);
+    next(err);
   }
 });
 
 // GET /admin/stats
-router.get('/stats', async (req, res, next) => {
+router.get('/stats', async (_req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
     await expirePendingBookings();
 
-    const usersResult = await query(
+    const usersResult = await query<{
+      total_users: number;
+      total_players: number;
+      total_owners: number;
+      blocked_users: number;
+    }>(
       `SELECT
          COUNT(*)::int AS total_users,
          COUNT(*) FILTER (WHERE role = 'player')::int AS total_players,
@@ -161,9 +186,15 @@ router.get('/stats', async (req, res, next) => {
        FROM users`
     );
 
-    const turfsResult = await query(`SELECT COUNT(*)::int AS total_turfs FROM turfs`);
+    const turfsResult = await query<{ total_turfs: number }>(
+      `SELECT COUNT(*)::int AS total_turfs FROM turfs`
+    );
 
-    const bookingsResult = await query(
+    const bookingsResult = await query<{
+      total_bookings: number;
+      active_bookings: number;
+      completed_bookings: number;
+    }>(
       `SELECT
          COUNT(*)::int AS total_bookings,
          COUNT(*) FILTER (WHERE status IN ('Pending', 'Paid', 'Approved'))::int AS active_bookings,
@@ -171,7 +202,11 @@ router.get('/stats', async (req, res, next) => {
        FROM bookings`
     );
 
-    const paymentsResult = await query(
+    const paymentsResult = await query<{
+      total_payments: number;
+      paid_payments: number;
+      total_revenue: string;
+    }>(
       `SELECT
          COUNT(*)::int AS total_payments,
          COUNT(*) FILTER (WHERE status = 'Paid')::int AS paid_payments,
@@ -183,23 +218,23 @@ router.get('/stats', async (req, res, next) => {
     const b = bookingsResult.rows[0];
     const p = paymentsResult.rows[0];
 
-    return res.json({
-      stats: {
-        totalUsers: u.total_users,
-        totalPlayers: u.total_players,
-        totalOwners: u.total_owners,
-        blockedUsers: u.blocked_users,
-        totalTurfs: turfsResult.rows[0].total_turfs,
-        totalBookings: b.total_bookings,
-        activeBookings: b.active_bookings,
-        completedBookings: b.completed_bookings,
-        totalPayments: p.total_payments,
-        paidPayments: p.paid_payments,
-        totalRevenue: Number(p.total_revenue),
-      },
-    });
+    const stats: AdminStats = {
+      totalUsers: u?.total_users ?? 0,
+      totalPlayers: u?.total_players ?? 0,
+      totalOwners: u?.total_owners ?? 0,
+      blockedUsers: u?.blocked_users ?? 0,
+      totalTurfs: turfsResult.rows[0]?.total_turfs ?? 0,
+      totalBookings: b?.total_bookings ?? 0,
+      activeBookings: b?.active_bookings ?? 0,
+      completedBookings: b?.completed_bookings ?? 0,
+      totalPayments: p?.total_payments ?? 0,
+      paidPayments: p?.paid_payments ?? 0,
+      totalRevenue: Number(p?.total_revenue ?? 0),
+    };
+
+    res.json({ stats });
   } catch (err) {
-    return next(err);
+    next(err);
   }
 });
 
