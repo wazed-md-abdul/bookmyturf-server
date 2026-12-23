@@ -5,7 +5,13 @@ import { env } from '../config/env.js';
 import { pool, query } from '../db/index.js';
 import { verifyRole, verifyToken } from '../middleware/auth.js';
 import type { BookingStatus } from '../types/index.js';
-import { expirePendingBookings } from '../utils/bookings.js';
+import { expirePendingBookings, parsePositiveIntId } from '../utils/bookings.js';
+import {
+  generateInvoicePdfBuffer,
+  getInvoiceDataByBookingId,
+  getInvoiceDataByTranId,
+} from '../utils/invoice.js';
+import { sendInvoiceEmails } from '../utils/mailer.js';
 import { formatZodError } from '../utils/validation.js';
 
 const router = Router();
@@ -31,6 +37,21 @@ type SettleResult =
 function getStripeClient(): Stripe | null {
   if (!env.STRIPE_SECRET_KEY) return null;
   return new Stripe(env.STRIPE_SECRET_KEY);
+}
+
+/**
+ * Generate the PDF invoice and email it to both the player (buyer) and turf owner.
+ * Runs asynchronously after payment commits so checkout redirects stay fast.
+ */
+async function dispatchInvoiceEmails(bookingId: number): Promise<void> {
+  try {
+    const invoice = await getInvoiceDataByBookingId(bookingId);
+    if (!invoice) return;
+    const pdfBuffer = await generateInvoicePdfBuffer(invoice);
+    await sendInvoiceEmails(invoice, pdfBuffer);
+  } catch (err) {
+    console.error(`[Invoice] Failed to dispatch invoice emails for booking #${bookingId}:`, err);
+  }
 }
 
 /**
@@ -66,6 +87,7 @@ async function verifyAndSettleStripeSession(sessionId: string): Promise<SettleRe
       : session.payment_intent?.id ?? null;
 
   const client = await pool.connect();
+  let settledResult: SettleResult;
   try {
     await client.query('BEGIN');
 
@@ -144,18 +166,24 @@ async function verifyAndSettleStripeSession(sessionId: string): Promise<SettleRe
     );
 
     await client.query('COMMIT');
-    return {
+
+    settledResult = {
       ok: true,
       alreadyPaid: false,
       bookingId: booking.id,
       tranId: payment.tran_id,
     };
   } catch (err) {
-    await client.query('ROLLBACK');
+    await client.query('ROLLBACK').catch(() => {});
     throw err;
   } finally {
     client.release();
   }
+
+  // Await email delivery AFTER releasing the DB client so Vercel serverless
+  // finishes sending both PDF invoices before freezing the function.
+  await dispatchInvoiceEmails(settledResult.bookingId);
+  return settledResult;
 }
 
 // POST /payments/init — creates a Stripe Checkout session (test mode) for a player's Pending booking
@@ -398,6 +426,98 @@ router.post(
       }
 
       res.json({ received: true });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+// GET /payments/invoice/by-tran/:tranId — download PDF invoice by Stripe session ID
+router.get(
+  '/invoice/by-tran/:tranId',
+  verifyToken,
+  async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    if (!req.user) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+
+    const tranId = typeof req.params.tranId === 'string' ? req.params.tranId.trim() : '';
+    if (!tranId) {
+      res.status(400).json({ error: 'Invalid transaction ID.' });
+      return;
+    }
+
+    try {
+      const invoice = await getInvoiceDataByTranId(tranId);
+      if (!invoice) {
+        res.status(404).json({ error: 'Paid invoice not found.' });
+        return;
+      }
+
+      const canAccess =
+        req.user.role === 'admin' ||
+        invoice.playerId === req.user.id ||
+        invoice.ownerId === req.user.id;
+
+      if (!canAccess) {
+        res.status(403).json({ error: 'Forbidden: you cannot download this invoice.' });
+        return;
+      }
+
+      const pdfBuffer = await generateInvoicePdfBuffer(invoice);
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${invoice.invoiceNumber}.pdf"`
+      );
+      res.send(pdfBuffer);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+// GET /payments/invoice/:bookingId — download PDF invoice (player buyer, turf owner, or admin)
+router.get(
+  '/invoice/:bookingId',
+  verifyToken,
+  async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    if (!req.user) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+
+    const bookingId = parsePositiveIntId(req.params.bookingId);
+    if (!bookingId) {
+      res.status(400).json({ error: 'Invalid booking ID.' });
+      return;
+    }
+
+    try {
+      const invoice = await getInvoiceDataByBookingId(bookingId);
+      if (!invoice) {
+        res.status(404).json({ error: 'No paid invoice found for this booking.' });
+        return;
+      }
+
+      const canAccess =
+        req.user.role === 'admin' ||
+        invoice.playerId === req.user.id ||
+        invoice.ownerId === req.user.id;
+
+      if (!canAccess) {
+        res.status(403).json({ error: 'Forbidden: you cannot download this invoice.' });
+        return;
+      }
+
+      const pdfBuffer = await generateInvoicePdfBuffer(invoice);
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${invoice.invoiceNumber}.pdf"`
+      );
+      res.send(pdfBuffer);
     } catch (err) {
       next(err);
     }
