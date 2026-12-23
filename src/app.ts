@@ -32,6 +32,8 @@ app.use(
   })
 );
 
+// Stripe webhook needs the unparsed raw body to verify the signature header
+app.use('/payments/ipn', express.raw({ type: 'application/json' }));
 app.use(express.json({ limit: '100kb' }));
 app.use(express.urlencoded({ extended: true }));
 app.use(cookieParser());

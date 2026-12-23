@@ -15,12 +15,14 @@ const envSchema = z.object({
   JWT_SECRET: z.string().min(32, 'JWT_SECRET must be at least 32 characters long'),
   JWT_EXPIRES_IN: z.string().min(1).default('7d'),
   GOOGLE_CLIENT_ID: z.string().optional().default(''),
-  SSLCOMMERZ_STORE_ID: z.string().optional().default(''),
-  SSLCOMMERZ_STORE_PASSWD: z.string().optional().default(''),
-  SSLCOMMERZ_IS_LIVE: z
-    .enum(['true', 'false'])
-    .default('false')
-    .transform((value) => value === 'true'),
+  STRIPE_SECRET_KEY: z.string().optional().default(''),
+  STRIPE_WEBHOOK_SECRET: z.string().optional().default(''),
+  STRIPE_CURRENCY: z
+    .string()
+    .trim()
+    .toLowerCase()
+    .regex(/^[a-z]{3}$/, 'STRIPE_CURRENCY must be a 3-letter currency code')
+    .default('bdt'),
 });
 
 const parsed = envSchema.safeParse(process.env);
@@ -48,9 +50,9 @@ export interface AppEnv {
   JWT_SECRET: string;
   JWT_EXPIRES_IN: string;
   GOOGLE_CLIENT_ID: string;
-  SSLCOMMERZ_STORE_ID: string;
-  SSLCOMMERZ_STORE_PASSWD: string;
-  SSLCOMMERZ_IS_LIVE: boolean;
+  STRIPE_SECRET_KEY: string;
+  STRIPE_WEBHOOK_SECRET: string;
+  STRIPE_CURRENCY: string;
   IS_PRODUCTION: boolean;
 }
 

@@ -1,9 +1,9 @@
-import crypto from 'node:crypto';
+import Stripe from 'stripe';
 import { Router, type NextFunction, type Request, type Response } from 'express';
 import { z } from 'zod';
 import { env } from '../config/env.js';
 import { pool, query } from '../db/index.js';
-import { verifyToken } from '../middleware/auth.js';
+import { verifyRole, verifyToken } from '../middleware/auth.js';
 import type { BookingStatus } from '../types/index.js';
 import { expirePendingBookings } from '../utils/bookings.js';
 import { formatZodError } from '../utils/validation.js';
@@ -14,22 +14,8 @@ const initPaymentSchema = z.object({
   booking_id: z.coerce.number().int().positive('booking_id must be a positive integer'),
 });
 
-interface SslCommerzInitResponse {
-  status?: string;
-  GatewayPageURL?: string;
-  failedreason?: string;
-}
-
-interface SslCommerzValidationResponse {
-  status?: string;
-  tran_id?: string;
-  amount?: string | number;
-  currency_type?: string;
-  currency?: string;
-}
-
 type SettleResult =
-  | { ok: true; alreadyPaid: boolean; bookingId: number }
+  | { ok: true; alreadyPaid: boolean; bookingId: number; tranId: string }
   | {
       ok: false;
       reason:
@@ -42,76 +28,48 @@ type SettleResult =
         | 'booking_not_pending';
     };
 
-function getSslCommerzBaseUrl(): string {
-  return env.SSLCOMMERZ_IS_LIVE
-    ? 'https://securepay.sslcommerz.com'
-    : 'https://sandbox.sslcommerz.com';
-}
-
-function isSslCommerzConfigured(): boolean {
-  return Boolean(env.SSLCOMMERZ_STORE_ID && env.SSLCOMMERZ_STORE_PASSWD);
+function getStripeClient(): Stripe | null {
+  if (!env.STRIPE_SECRET_KEY) return null;
+  return new Stripe(env.STRIPE_SECRET_KEY);
 }
 
 /**
- * Verify a transaction directly with SSLCommerz's Order Validation API.
- * Never trust callback payload fields alone.
+ * Retrieve a Stripe Checkout Session directly from Stripe, verify amount/currency/status,
+ * and atomically mark both payments and bookings as Paid in one DB transaction.
  */
-async function verifyWithSslCommerz(valId: string): Promise<SslCommerzValidationResponse> {
-  const baseUrl = getSslCommerzBaseUrl();
-  const url = new URL(`${baseUrl}/validator/api/validationserverAPI.php`);
-  url.searchParams.set('val_id', valId);
-  url.searchParams.set('store_id', env.SSLCOMMERZ_STORE_ID);
-  url.searchParams.set('store_passwd', env.SSLCOMMERZ_STORE_PASSWD);
-  url.searchParams.set('format', 'json');
-
-  const response = await fetch(url, { method: 'GET' });
-  if (!response.ok) {
-    throw new Error(`SSLCommerz validation API returned HTTP ${response.status}`);
-  }
-  return (await response.json()) as SslCommerzValidationResponse;
-}
-
-/**
- * Atomically mark both payments and bookings as Paid inside a single transaction
- * after verifying the payment with SSLCommerz.
- */
-async function verifyAndSettlePayment(params: {
-  tranId: string;
-  valId: string;
-}): Promise<SettleResult> {
-  const { tranId, valId } = params;
-
-  if (!tranId || !valId) {
+async function verifyAndSettleStripeSession(sessionId: string): Promise<SettleResult> {
+  if (!sessionId) {
     return { ok: false, reason: 'missing_params' };
   }
 
-  if (!isSslCommerzConfigured()) {
+  const stripe = getStripeClient();
+  if (!stripe) {
     return { ok: false, reason: 'not_configured' };
   }
 
-  // Verify with the payment gateway BEFORE opening the DB transaction
-  let validation: SslCommerzValidationResponse;
+  let session: Stripe.Checkout.Session;
   try {
-    validation = await verifyWithSslCommerz(valId);
+    session = await stripe.checkout.sessions.retrieve(sessionId);
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err);
-    console.error('SSLCommerz validation error:', message);
+    console.error('Stripe session verification error:', message);
     return { ok: false, reason: 'gateway_error' };
   }
 
-  const validStatus = validation.status === 'VALID' || validation.status === 'VALIDATED';
-  if (!validStatus || validation.tran_id !== tranId) {
+  if (session.payment_status !== 'paid') {
     return { ok: false, reason: 'invalid_payment' };
   }
 
-  const validatedAmount = Number(validation.amount);
-  const currency = validation.currency_type ?? validation.currency ?? '';
+  const paymentIntentId =
+    typeof session.payment_intent === 'string'
+      ? session.payment_intent
+      : session.payment_intent?.id ?? null;
 
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
 
-    // Lock the payment row so concurrent success/IPN callbacks cannot double-process
+    // Lock the payment row so concurrent redirect + webhook cannot double-process
     const paymentResult = await client.query<{
       id: number;
       booking_id: number;
@@ -123,7 +81,7 @@ async function verifyAndSettlePayment(params: {
        FROM payments
        WHERE tran_id = $1
        FOR UPDATE`,
-      [tranId]
+      [session.id]
     );
 
     const payment = paymentResult.rows[0];
@@ -134,18 +92,25 @@ async function verifyAndSettlePayment(params: {
 
     if (payment.status === 'Paid') {
       await client.query('COMMIT');
-      return { ok: true, alreadyPaid: true, bookingId: payment.booking_id };
+      return {
+        ok: true,
+        alreadyPaid: true,
+        bookingId: payment.booking_id,
+        tranId: payment.tran_id,
+      };
     }
 
+    const expectedMinorAmount = Math.round(Number(payment.amount) * 100);
+    const sessionCurrency = (session.currency ?? '').toLowerCase();
+
     if (
-      !Number.isFinite(validatedAmount) ||
-      Math.abs(validatedAmount - Number(payment.amount)) >= 0.01 ||
-      (currency !== '' && currency !== 'BDT')
+      session.amount_total !== expectedMinorAmount ||
+      sessionCurrency !== env.STRIPE_CURRENCY
     ) {
-      await client.query(`UPDATE payments SET status = 'Failed', val_id = $1 WHERE id = $2`, [
-        valId,
-        payment.id,
-      ]);
+      await client.query(
+        `UPDATE payments SET status = 'Failed', val_id = $1 WHERE id = $2`,
+        [paymentIntentId, payment.id]
+      );
       await client.query('COMMIT');
       return { ok: false, reason: 'amount_mismatch' };
     }
@@ -168,7 +133,7 @@ async function verifyAndSettlePayment(params: {
       `UPDATE payments
        SET status = 'Paid', val_id = $1
        WHERE id = $2`,
-      [valId, payment.id]
+      [paymentIntentId, payment.id]
     );
 
     await client.query(
@@ -179,7 +144,12 @@ async function verifyAndSettlePayment(params: {
     );
 
     await client.query('COMMIT');
-    return { ok: true, alreadyPaid: false, bookingId: booking.id };
+    return {
+      ok: true,
+      alreadyPaid: false,
+      bookingId: booking.id,
+      tranId: payment.tran_id,
+    };
   } catch (err) {
     await client.query('ROLLBACK');
     throw err;
@@ -188,180 +158,250 @@ async function verifyAndSettlePayment(params: {
   }
 }
 
-// POST /payments/init — starts an SSLCommerz sandbox session for a Pending booking
-router.post('/init', verifyToken, async (req: Request, res: Response, next: NextFunction): Promise<void> => {
-  if (!req.user) {
-    res.status(401).json({ error: 'Authentication required.' });
-    return;
-  }
-
-  if (!isSslCommerzConfigured()) {
-    res.status(503).json({
-      error:
-        'SSLCommerz is not configured. Set SSLCOMMERZ_STORE_ID and SSLCOMMERZ_STORE_PASSWD in server/.env.',
-    });
-    return;
-  }
-
-  const parsed = initPaymentSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({
-      error: 'Validation failed.',
-      details: formatZodError(parsed.error),
-    });
-    return;
-  }
-
-  try {
-    await expirePendingBookings();
-
-    const bookingResult = await query<{
-      id: number;
-      player_id: number;
-      date: string;
-      hour: number;
-      amount: string;
-      status: BookingStatus;
-      turf_name: string;
-      turf_area: string;
-    }>(
-      `SELECT b.id, b.player_id, b.date::text AS date, b.hour, b.amount, b.status,
-              t.name AS turf_name, t.area AS turf_area
-       FROM bookings b
-       JOIN turfs t ON t.id = b.turf_id
-       WHERE b.id = $1`,
-      [parsed.data.booking_id]
-    );
-
-    const booking = bookingResult.rows[0];
-    if (!booking) {
-      res.status(404).json({ error: 'Booking not found.' });
+// POST /payments/init — creates a Stripe Checkout session (test mode) for a player's Pending booking
+router.post(
+  '/init',
+  verifyToken,
+  verifyRole('player'),
+  async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    if (!req.user) {
+      res.status(401).json({ error: 'Authentication required.' });
       return;
     }
 
-    if (booking.player_id !== req.user.id) {
-      res.status(403).json({ error: 'Forbidden: you can only pay for your own booking.' });
-      return;
-    }
-
-    if (booking.status !== 'Pending') {
-      res.status(409).json({
-        error: `This booking cannot be paid because its status is "${booking.status}".`,
+    const stripe = getStripeClient();
+    if (!stripe) {
+      res.status(503).json({
+        error: 'Stripe is not configured. Set STRIPE_SECRET_KEY in server/.env.',
       });
       return;
     }
 
-    const tranId = `BMT-${booking.id}-${crypto.randomBytes(6).toString('hex')}`;
-    const amount = Number(booking.amount);
-
-    await query(
-      `INSERT INTO payments (booking_id, player_id, tran_id, amount, status)
-       VALUES ($1, $2, $3, $4, 'Pending')`,
-      [booking.id, req.user.id, tranId, amount]
-    );
-
-    const payload = new URLSearchParams({
-      store_id: env.SSLCOMMERZ_STORE_ID,
-      store_passwd: env.SSLCOMMERZ_STORE_PASSWD,
-      total_amount: amount.toFixed(2),
-      currency: 'BDT',
-      tran_id: tranId,
-      success_url: `${env.SERVER_URL}/payments/success`,
-      fail_url: `${env.SERVER_URL}/payments/fail`,
-      cancel_url: `${env.SERVER_URL}/payments/fail`,
-      ipn_url: `${env.SERVER_URL}/payments/ipn`,
-      product_name: `${booking.turf_name} (${booking.date} ${booking.hour}:00)`,
-      product_category: 'Football Turf Booking',
-      product_profile: 'non-physical-goods',
-      shipping_method: 'NO',
-      cus_name: req.user.name,
-      cus_email: req.user.email,
-      cus_add1: booking.turf_area,
-      cus_city: 'Dhaka',
-      cus_country: 'Bangladesh',
-      cus_phone: '01700000000',
-    });
-
-    const gatewayRes = await fetch(`${getSslCommerzBaseUrl()}/gwprocess/v4/api.php`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: payload,
-    });
-
-    const gatewayData = (await gatewayRes.json()) as SslCommerzInitResponse;
-
-    if (gatewayData.status !== 'SUCCESS' || !gatewayData.GatewayPageURL) {
-      await query(`UPDATE payments SET status = 'Failed' WHERE tran_id = $1`, [tranId]);
-      res.status(502).json({
-        error: gatewayData.failedreason || 'Could not start SSLCommerz payment session.',
+    const parsed = initPaymentSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'Validation failed.',
+        details: formatZodError(parsed.error),
       });
       return;
     }
 
-    res.json({
-      gatewayUrl: gatewayData.GatewayPageURL,
-      tran_id: tranId,
-    });
-  } catch (err) {
-    next(err);
-  }
-});
+    try {
+      await expirePendingBookings();
 
-// POST /payments/success — SSLCommerz redirects browser here after payment
-router.post('/success', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
-  const tranId = typeof req.body?.tran_id === 'string' ? req.body.tran_id.trim() : '';
-  const valId = typeof req.body?.val_id === 'string' ? req.body.val_id.trim() : '';
-
-  try {
-    const result = await verifyAndSettlePayment({ tranId, valId });
-    const statusParam = result.ok ? 'success' : 'failed';
-    const target = `${env.CLIENT_URL}/dashboard/player?payment=${statusParam}&tran_id=${encodeURIComponent(tranId)}`;
-    res.redirect(303, target);
-  } catch (err) {
-    next(err);
-  }
-});
-
-// POST /payments/fail — SSLCommerz redirects browser here on failure or cancel
-router.post('/fail', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
-  const tranId = typeof req.body?.tran_id === 'string' ? req.body.tran_id.trim() : '';
-
-  try {
-    if (tranId) {
-      await query(
-        `UPDATE payments
-         SET status = 'Failed'
-         WHERE tran_id = $1 AND status = 'Pending'`,
-        [tranId]
+      const bookingResult = await query<{
+        id: number;
+        player_id: number;
+        date: string;
+        hour: number;
+        amount: string;
+        status: BookingStatus;
+        turf_name: string;
+        turf_area: string;
+      }>(
+        `SELECT b.id, b.player_id, b.date::text AS date, b.hour, b.amount, b.status,
+                t.name AS turf_name, t.area AS turf_area
+         FROM bookings b
+         JOIN turfs t ON t.id = b.turf_id
+         WHERE b.id = $1`,
+        [parsed.data.booking_id]
       );
+
+      const booking = bookingResult.rows[0];
+      if (!booking) {
+        res.status(404).json({ error: 'Booking not found.' });
+        return;
+      }
+
+      if (booking.player_id !== req.user.id) {
+        res.status(403).json({ error: 'Forbidden: you can only pay for your own booking.' });
+        return;
+      }
+
+      if (booking.status !== 'Pending') {
+        res.status(409).json({
+          error: `This booking cannot be paid because its status is "${booking.status}".`,
+        });
+        return;
+      }
+
+      const amount = Number(booking.amount);
+      const unitAmount = Math.round(amount * 100);
+
+      const session = await stripe.checkout.sessions.create({
+        mode: 'payment',
+        customer_email: req.user.email,
+        line_items: [
+          {
+            quantity: 1,
+            price_data: {
+              currency: env.STRIPE_CURRENCY,
+              unit_amount: unitAmount,
+              product_data: {
+                name: `${booking.turf_name} — ${booking.date}`,
+                description: `Football turf slot (${String(booking.hour).padStart(2, '0')}:00 - ${String(booking.hour + 1).padStart(2, '0')}:00) · ${booking.turf_area}`,
+              },
+            },
+          },
+        ],
+        metadata: {
+          booking_id: String(booking.id),
+          player_id: String(req.user.id),
+        },
+        success_url: `${env.SERVER_URL}/payments/success?session_id={CHECKOUT_SESSION_ID}`,
+        cancel_url: `${env.SERVER_URL}/payments/fail?booking_id=${booking.id}`,
+      });
+
+      if (!session.url) {
+        res.status(502).json({ error: 'Stripe did not return a checkout URL.' });
+        return;
+      }
+
+      // Store Stripe Checkout Session ID in tran_id for server-side verification
+      await query(
+        `INSERT INTO payments (booking_id, player_id, tran_id, amount, status)
+         VALUES ($1, $2, $3, $4, 'Pending')`,
+        [booking.id, req.user.id, session.id, amount]
+      );
+
+      res.json({
+        gatewayUrl: session.url,
+        tran_id: session.id,
+      });
+    } catch (err) {
+      next(err);
     }
-
-    const target = `${env.CLIENT_URL}/dashboard/player?payment=failed&tran_id=${encodeURIComponent(tranId)}`;
-    res.redirect(303, target);
-  } catch (err) {
-    next(err);
   }
-});
+);
 
-// POST /payments/ipn — server-to-server Instant Payment Notification from SSLCommerz
-router.post('/ipn', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
-  const tranId = typeof req.body?.tran_id === 'string' ? req.body.tran_id.trim() : '';
-  const valId = typeof req.body?.val_id === 'string' ? req.body.val_id.trim() : '';
+// GET /payments/success — Stripe redirects browser here after checkout
+router.get(
+  '/success',
+  async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    const sessionId = typeof req.query.session_id === 'string' ? req.query.session_id.trim() : '';
 
-  try {
-    const result = await verifyAndSettlePayment({ tranId, valId });
-    if (!result.ok) {
-      res.status(400).json({ verified: false, reason: result.reason });
+    try {
+      const result = await verifyAndSettleStripeSession(sessionId);
+      const statusParam = result.ok ? 'success' : 'failed';
+      const target = `${env.CLIENT_URL}/checkout/result?payment=${statusParam}&tran_id=${encodeURIComponent(sessionId)}`;
+      res.redirect(303, target);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+// GET /payments/fail — Stripe redirects browser here if checkout is cancelled
+router.get(
+  '/fail',
+  async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    const bookingId =
+      typeof req.query.booking_id === 'string' && /^\d+$/.test(req.query.booking_id)
+        ? Number(req.query.booking_id)
+        : null;
+    const sessionId = typeof req.query.session_id === 'string' ? req.query.session_id.trim() : '';
+
+    try {
+      let failedTranId = sessionId;
+
+      if (sessionId) {
+        await query(
+          `UPDATE payments
+           SET status = 'Failed'
+           WHERE tran_id = $1 AND status = 'Pending'`,
+          [sessionId]
+        );
+      } else if (bookingId) {
+        const latest = await query<{ tran_id: string }>(
+          `UPDATE payments
+           SET status = 'Failed'
+           WHERE id = (
+             SELECT id FROM payments
+             WHERE booking_id = $1 AND status = 'Pending'
+             ORDER BY created_at DESC, id DESC
+             LIMIT 1
+           )
+           RETURNING tran_id`,
+          [bookingId]
+        );
+        failedTranId = latest.rows[0]?.tran_id ?? '';
+      }
+
+      const target = `${env.CLIENT_URL}/checkout/result?payment=failed&tran_id=${encodeURIComponent(failedTranId)}`;
+      res.redirect(303, target);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+// POST /payments/ipn — Stripe webhook endpoint (raw body required for signature verification)
+router.post(
+  '/ipn',
+  async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    const stripe = getStripeClient();
+    if (!stripe) {
+      res.status(503).json({ verified: false, reason: 'not_configured' });
       return;
     }
-    res.json({
-      verified: true,
-      alreadyPaid: result.alreadyPaid,
-      bookingId: result.bookingId,
-    });
-  } catch (err) {
-    next(err);
+
+    if (!env.STRIPE_WEBHOOK_SECRET) {
+      res.status(503).json({
+        verified: false,
+        reason: 'webhook_secret_missing',
+      });
+      return;
+    }
+
+    const signature = req.get('stripe-signature');
+    if (!signature || !Buffer.isBuffer(req.body)) {
+      res.status(400).json({ verified: false, reason: 'missing_signature' });
+      return;
+    }
+
+    let event: Stripe.Event;
+    try {
+      event = stripe.webhooks.constructEvent(req.body, signature, env.STRIPE_WEBHOOK_SECRET);
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Invalid signature';
+      console.error('Stripe webhook signature error:', message);
+      res.status(400).json({ verified: false, reason: 'invalid_signature' });
+      return;
+    }
+
+    try {
+      if (
+        event.type === 'checkout.session.completed' ||
+        event.type === 'checkout.session.async_payment_succeeded'
+      ) {
+        const session = event.data.object as Stripe.Checkout.Session;
+        const result = await verifyAndSettleStripeSession(session.id);
+        if (!result.ok) {
+          res.status(400).json({ verified: false, reason: result.reason });
+          return;
+        }
+        res.json({
+          received: true,
+          verified: true,
+          alreadyPaid: result.alreadyPaid,
+          bookingId: result.bookingId,
+        });
+        return;
+      }
+
+      if (event.type === 'checkout.session.expired') {
+        const session = event.data.object as Stripe.Checkout.Session;
+        await query(
+          `UPDATE payments SET status = 'Failed' WHERE tran_id = $1 AND status = 'Pending'`,
+          [session.id]
+        );
+      }
+
+      res.json({ received: true });
+    } catch (err) {
+      next(err);
+    }
   }
-});
+);
 
 export default router;

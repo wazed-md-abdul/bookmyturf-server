@@ -4,13 +4,9 @@ import { AUTH_COOKIE_NAME } from '../utils/jwt.js';
 
 const SAFE_METHODS = new Set<string>(['GET', 'HEAD', 'OPTIONS']);
 
-// External payment gateway callbacks cannot send our site's Origin header.
-// They are verified server-to-server with SSLCommerz's validation API instead.
-const CSRF_EXEMPT_PATHS = new Set<string>([
-  '/payments/success',
-  '/payments/fail',
-  '/payments/ipn',
-]);
+// External Stripe webhook requests cannot send our site's Origin header.
+// They are verified with Stripe's webhook signature header instead.
+const CSRF_EXEMPT_PATHS = new Set<string>(['/payments/ipn']);
 
 function extractOrigin(urlString: string): string | null {
   try {

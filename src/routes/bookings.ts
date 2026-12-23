@@ -1,7 +1,7 @@
 import { Router, type NextFunction, type Request, type Response } from 'express';
 import { z } from 'zod';
 import { query } from '../db/index.js';
-import { verifyToken } from '../middleware/auth.js';
+import { verifyRole, verifyToken } from '../middleware/auth.js';
 import { isPgErrorWithCode } from '../middleware/errorHandler.js';
 import { BOOKING_STATUSES, type BookingRow, type BookingStatus } from '../types/index.js';
 import {
@@ -26,8 +26,8 @@ const updateBookingStatusSchema = z.object({
   status: z.enum(BOOKING_STATUSES),
 });
 
-// POST /bookings — player reserves a slot (starts as Pending for 10 minutes)
-router.post('/', verifyToken, async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+// POST /bookings — only players can reserve a slot (starts as Pending for 10 minutes)
+router.post('/', verifyToken, verifyRole('player'), async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   if (!req.user) {
     res.status(401).json({ error: 'Authentication required.' });
     return;
