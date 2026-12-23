@@ -67,6 +67,10 @@ export function toSafeUser(user: SafeUser | UserRow): SafeUser {
     preferred_position: user.preferred_position ?? null,
     business_name: user.business_name ?? null,
     profile_completed: Boolean(user.profile_completed),
+    is_featured: Boolean(user.is_featured),
+    is_flagged: Boolean(user.is_flagged),
+    flag_reason: user.flag_reason ?? null,
+    flagged_at: user.flagged_at ?? null,
     is_blocked: user.is_blocked,
     created_at: user.created_at,
   };

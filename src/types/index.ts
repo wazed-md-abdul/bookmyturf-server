@@ -33,6 +33,10 @@ export interface UserRow {
   preferred_position: string | null;
   business_name: string | null;
   profile_completed: boolean;
+  is_featured: boolean;
+  is_flagged: boolean;
+  flag_reason: string | null;
+  flagged_at: Date | null;
   is_blocked: boolean;
   created_at: Date;
 }
@@ -49,6 +53,10 @@ export interface SafeUser {
   preferred_position: string | null;
   business_name: string | null;
   profile_completed: boolean;
+  is_featured: boolean;
+  is_flagged: boolean;
+  flag_reason: string | null;
+  flagged_at: Date | null;
   is_blocked: boolean;
   created_at: Date;
 }
@@ -72,6 +80,8 @@ export interface TurfRow {
   close_hour: number;
   description: string;
   image_url: string | null;
+  is_featured?: boolean;
+  featured_at?: Date | null;
   created_at: Date;
 }
 
@@ -87,6 +97,8 @@ export interface TurfDTO {
   close_hour: number;
   description: string;
   image_url: string | null;
+  is_featured: boolean;
+  featured_at: Date | null;
   created_at: Date;
 }
 
@@ -153,11 +165,59 @@ export interface OwnerStats {
   revenue: number;
 }
 
+export type FeatureRequestStatus = 'Pending' | 'Approved' | 'Rejected';
+export type FeatureRequestType = 'turf' | 'profile';
+
+export interface FeatureRequestDTO {
+  id: number;
+  owner_id: number;
+  turf_id: number | null;
+  request_type: FeatureRequestType;
+  message: string;
+  status: FeatureRequestStatus;
+  admin_note: string | null;
+  created_at: Date;
+  updated_at: Date;
+  owner_name?: string;
+  owner_email?: string;
+  owner_avatar_url?: string | null;
+  owner_is_flagged?: boolean;
+  owner_is_featured?: boolean;
+  turf_name?: string | null;
+  turf_area?: string | null;
+  turf_is_featured?: boolean | null;
+  message_count?: number;
+  last_message?: string | null;
+}
+
+export interface RequestMessageDTO {
+  id: number;
+  request_id: number;
+  sender_id: number;
+  sender_role: 'owner' | 'admin';
+  sender_name: string;
+  body: string;
+  created_at: Date;
+}
+
+export interface FeaturedOwnerDTO {
+  id: number;
+  name: string;
+  avatar_url: string | null;
+  city: string | null;
+  business_name: string | null;
+  bio: string;
+  turf_count: number;
+}
+
 export interface AdminStats {
   totalUsers: number;
   totalPlayers: number;
   totalOwners: number;
   blockedUsers: number;
+  flaggedUsers: number;
+  pendingFeatureRequests: number;
+  featuredTurfs: number;
   totalTurfs: number;
   totalBookings: number;
   activeBookings: number;

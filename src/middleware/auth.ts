@@ -31,6 +31,7 @@ export async function verifyToken(
     const result = await query<SafeUser>(
       `SELECT id, name, email, role, avatar_url, phone, city, bio,
               preferred_position, business_name, profile_completed,
+              is_featured, is_flagged, flag_reason, flagged_at,
               is_blocked, created_at
        FROM users
        WHERE id = $1`,

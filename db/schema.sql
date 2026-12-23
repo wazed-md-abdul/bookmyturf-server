@@ -16,6 +16,10 @@ CREATE TABLE IF NOT EXISTS users (
   preferred_position VARCHAR(40),
   business_name VARCHAR(120),
   profile_completed BOOLEAN NOT NULL DEFAULT FALSE,
+  is_featured BOOLEAN NOT NULL DEFAULT FALSE,
+  is_flagged BOOLEAN NOT NULL DEFAULT FALSE,
+  flag_reason TEXT,
+  flagged_at TIMESTAMPTZ,
   is_blocked BOOLEAN NOT NULL DEFAULT FALSE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -28,6 +32,10 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS bio TEXT NOT NULL DEFAULT '';
 ALTER TABLE users ADD COLUMN IF NOT EXISTS preferred_position VARCHAR(40);
 ALTER TABLE users ADD COLUMN IF NOT EXISTS business_name VARCHAR(120);
 ALTER TABLE users ADD COLUMN IF NOT EXISTS profile_completed BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS is_featured BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS is_flagged BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS flag_reason TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS flagged_at TIMESTAMPTZ;
 
 CREATE TABLE IF NOT EXISTS turfs (
   id SERIAL PRIMARY KEY,
@@ -40,9 +48,14 @@ CREATE TABLE IF NOT EXISTS turfs (
   close_hour SMALLINT NOT NULL CHECK (close_hour >= 1 AND close_hour <= 24),
   description TEXT NOT NULL DEFAULT '',
   image_url TEXT,
+  is_featured BOOLEAN NOT NULL DEFAULT FALSE,
+  featured_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   CHECK (close_hour > open_hour)
 );
+
+ALTER TABLE turfs ADD COLUMN IF NOT EXISTS is_featured BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE turfs ADD COLUMN IF NOT EXISTS featured_at TIMESTAMPTZ;
 
 CREATE TABLE IF NOT EXISTS bookings (
   id SERIAL PRIMARY KEY,
@@ -69,5 +82,30 @@ CREATE TABLE IF NOT EXISTS payments (
   val_id VARCHAR(120),
   amount NUMERIC(10, 2) NOT NULL CHECK (amount >= 0),
   status VARCHAR(30) NOT NULL DEFAULT 'Pending',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Owner requests asking admin to feature a turf or their profile on the homepage
+CREATE TABLE IF NOT EXISTS feature_requests (
+  id SERIAL PRIMARY KEY,
+  owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  turf_id INTEGER REFERENCES turfs(id) ON DELETE CASCADE,
+  request_type VARCHAR(20) NOT NULL DEFAULT 'turf'
+    CHECK (request_type IN ('turf', 'profile')),
+  message TEXT NOT NULL DEFAULT '',
+  status VARCHAR(20) NOT NULL DEFAULT 'Pending'
+    CHECK (status IN ('Pending', 'Approved', 'Rejected')),
+  admin_note TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Two-way message thread between owner and admin for each feature request
+CREATE TABLE IF NOT EXISTS request_messages (
+  id SERIAL PRIMARY KEY,
+  request_id INTEGER NOT NULL REFERENCES feature_requests(id) ON DELETE CASCADE,
+  sender_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  sender_role VARCHAR(20) NOT NULL CHECK (sender_role IN ('owner', 'admin')),
+  body TEXT NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );

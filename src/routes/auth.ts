@@ -32,10 +32,10 @@ const googleSchema = z.object({
 });
 
 const USER_SAFE_COLS =
-  'id, name, email, role, avatar_url, phone, city, bio, preferred_position, business_name, profile_completed, is_blocked, created_at';
+  'id, name, email, role, avatar_url, phone, city, bio, preferred_position, business_name, profile_completed, is_featured, is_flagged, flag_reason, flagged_at, is_blocked, created_at';
 
 const USER_AUTH_COLS =
-  'id, name, email, password_hash, google_id, role, avatar_url, phone, city, bio, preferred_position, business_name, profile_completed, is_blocked, created_at';
+  'id, name, email, password_hash, google_id, role, avatar_url, phone, city, bio, preferred_position, business_name, profile_completed, is_featured, is_flagged, flag_reason, flagged_at, is_blocked, created_at';
 
 function isValidAvatarUrl(value: string): boolean {
   if (value === '') return true;
