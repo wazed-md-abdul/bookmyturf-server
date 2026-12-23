@@ -117,6 +117,8 @@ function formatTurf(row: TurfRow): TurfDTO {
     close_hour: row.close_hour,
     description: row.description,
     image_url: row.image_url,
+    is_featured: Boolean(row.is_featured),
+    featured_at: row.featured_at ?? null,
     created_at: row.created_at,
   };
 }
@@ -174,7 +176,7 @@ router.get('/', async (req: Request, res: Response, next: NextFunction): Promise
     const listResult = await query<TurfRow>(
       `SELECT t.id, t.owner_id, u.name AS owner_name, t.name, t.area, t.size,
               t.price_per_hour, t.open_hour, t.close_hour, t.description,
-              t.image_url, t.created_at
+              t.image_url, t.is_featured, t.featured_at, t.created_at
        FROM turfs t
        JOIN users u ON u.id = t.owner_id
        ${whereClause}
@@ -197,6 +199,46 @@ router.get('/', async (req: Request, res: Response, next: NextFunction): Promise
   }
 });
 
+// GET /turfs/featured — public homepage featured turfs & featured owners chosen by admin
+router.get('/featured', async (_req: Request, res: Response, next: NextFunction): Promise<void> => {
+  try {
+    const turfsResult = await query<TurfRow>(
+      `SELECT t.id, t.owner_id, u.name AS owner_name, t.name, t.area, t.size,
+              t.price_per_hour, t.open_hour, t.close_hour, t.description,
+              t.image_url, t.is_featured, t.featured_at, t.created_at
+       FROM turfs t
+       JOIN users u ON u.id = t.owner_id
+       WHERE t.is_featured = TRUE
+       ORDER BY t.featured_at DESC NULLS LAST, t.id DESC`
+    );
+
+    const ownersResult = await query<{
+      id: number;
+      name: string;
+      avatar_url: string | null;
+      city: string | null;
+      business_name: string | null;
+      bio: string;
+      turf_count: number;
+    }>(
+      `SELECT u.id, u.name, u.avatar_url, u.city, u.business_name, u.bio,
+              COUNT(t.id)::int AS turf_count
+       FROM users u
+       LEFT JOIN turfs t ON t.owner_id = u.id
+       WHERE u.role = 'owner' AND u.is_featured = TRUE AND u.is_blocked = FALSE
+       GROUP BY u.id
+       ORDER BY u.name ASC`
+    );
+
+    res.json({
+      turfs: turfsResult.rows.map(formatTurf),
+      owners: ownersResult.rows,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
 // GET /turfs/:id
 router.get('/:id', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   const turfId = parsePositiveIntId(req.params.id);
@@ -209,7 +251,7 @@ router.get('/:id', async (req: Request, res: Response, next: NextFunction): Prom
     const result = await query<TurfRow>(
       `SELECT t.id, t.owner_id, u.name AS owner_name, t.name, t.area, t.size,
               t.price_per_hour, t.open_hour, t.close_hour, t.description,
-              t.image_url, t.created_at
+              t.image_url, t.is_featured, t.featured_at, t.created_at
        FROM turfs t
        JOIN users u ON u.id = t.owner_id
        WHERE t.id = $1`,

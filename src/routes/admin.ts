@@ -5,10 +5,13 @@ import { verifyRole, verifyToken } from '../middleware/auth.js';
 import {
   USER_ROLES,
   type AdminStats,
+  type FeatureRequestDTO,
   type PaymentDTO,
   type PaymentRow,
+  type RequestMessageDTO,
   type Role,
   type SafeUser,
+  type TurfRow,
 } from '../types/index.js';
 import { expirePendingBookings, parsePositiveIntId } from '../utils/bookings.js';
 import { toSafeUser } from '../utils/jwt.js';
@@ -16,14 +19,41 @@ import { formatZodError } from '../utils/validation.js';
 
 const router = Router();
 
+const USER_ADMIN_COLS =
+  'id, name, email, role, avatar_url, phone, city, bio, preferred_position, business_name, profile_completed, is_featured, is_flagged, flag_reason, flagged_at, is_blocked, created_at';
+
 const updateUserSchema = z
   .object({
     role: z.enum(USER_ROLES).optional(),
     is_blocked: z.boolean().optional(),
+    is_featured: z.boolean().optional(),
+    is_flagged: z.boolean().optional(),
+    flag_reason: z.string().trim().max(300, 'Reason is too long').nullable().optional(),
   })
-  .refine((data) => data.role !== undefined || data.is_blocked !== undefined, {
-    message: 'Provide role or is_blocked to update.',
-  });
+  .refine(
+    (data) =>
+      data.role !== undefined ||
+      data.is_blocked !== undefined ||
+      data.is_featured !== undefined ||
+      data.is_flagged !== undefined ||
+      data.flag_reason !== undefined,
+    {
+      message: 'Provide at least one field to update.',
+    }
+  );
+
+const toggleFeaturedSchema = z.object({
+  is_featured: z.boolean(),
+});
+
+const reviewRequestSchema = z.object({
+  status: z.enum(['Approved', 'Rejected']),
+  admin_note: z.string().trim().max(400).nullable().optional(),
+});
+
+const sendMessageSchema = z.object({
+  body: z.string().trim().min(1, 'Reply cannot be empty').max(1000, 'Reply is too long'),
+});
 
 // All admin routes require a logged-in admin
 router.use(verifyToken, verifyRole('admin'));
@@ -58,7 +88,7 @@ router.get('/users', async (req: Request, res: Response, next: NextFunction): Pr
 
   try {
     const result = await query<SafeUser>(
-      `SELECT id, name, email, role, is_blocked, created_at
+      `SELECT ${USER_ADMIN_COLS}
        FROM users
        ${whereClause}
        ORDER BY created_at DESC, id DESC`,
@@ -71,7 +101,7 @@ router.get('/users', async (req: Request, res: Response, next: NextFunction): Pr
   }
 });
 
-// PATCH /admin/users/:id — change role or block/unblock user
+// PATCH /admin/users/:id — change role, block/unblock, feature/unfeature owner, or flag/unflag user
 router.patch('/users/:id', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   if (!req.user) {
     res.status(401).json({ error: 'Authentication required.' });
@@ -98,6 +128,10 @@ router.patch('/users/:id', async (req: Request, res: Response, next: NextFunctio
       res.status(400).json({ error: 'You cannot block your own admin account.' });
       return;
     }
+    if (parsed.data.is_flagged === true) {
+      res.status(400).json({ error: 'You cannot flag your own admin account.' });
+      return;
+    }
     if (parsed.data.role && parsed.data.role !== 'admin') {
       res.status(400).json({ error: 'You cannot remove your own admin role.' });
       return;
@@ -117,6 +151,27 @@ router.patch('/users/:id', async (req: Request, res: Response, next: NextFunctio
     updates.push(`is_blocked = $${params.length}`);
   }
 
+  if (parsed.data.is_featured !== undefined) {
+    params.push(parsed.data.is_featured);
+    updates.push(`is_featured = $${params.length}`);
+  }
+
+  if (parsed.data.is_flagged !== undefined) {
+    params.push(parsed.data.is_flagged);
+    updates.push(`is_flagged = $${params.length}`);
+    if (parsed.data.is_flagged) {
+      updates.push(`flagged_at = NOW()`);
+      params.push(parsed.data.flag_reason?.trim() || null);
+      updates.push(`flag_reason = $${params.length}`);
+    } else {
+      updates.push(`flagged_at = NULL`);
+      updates.push(`flag_reason = NULL`);
+    }
+  } else if (parsed.data.flag_reason !== undefined) {
+    params.push(parsed.data.flag_reason?.trim() || null);
+    updates.push(`flag_reason = $${params.length}`);
+  }
+
   params.push(userId);
 
   try {
@@ -124,7 +179,7 @@ router.patch('/users/:id', async (req: Request, res: Response, next: NextFunctio
       `UPDATE users
        SET ${updates.join(', ')}
        WHERE id = $${params.length}
-       RETURNING id, name, email, role, is_blocked, created_at`,
+       RETURNING ${USER_ADMIN_COLS}`,
       params
     );
 
@@ -135,6 +190,255 @@ router.patch('/users/:id', async (req: Request, res: Response, next: NextFunctio
     }
 
     res.json({ user: toSafeUser(updatedUser) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// GET /admin/turfs — list all turfs so admin can manually pick homepage featured turfs
+router.get('/turfs', async (_req: Request, res: Response, next: NextFunction): Promise<void> => {
+  try {
+    const result = await query<TurfRow>(
+      `SELECT t.id, t.owner_id, u.name AS owner_name, t.name, t.area, t.size,
+              t.price_per_hour, t.open_hour, t.close_hour, t.description,
+              t.image_url, t.is_featured, t.featured_at, t.created_at
+       FROM turfs t
+       JOIN users u ON u.id = t.owner_id
+       ORDER BY t.is_featured DESC, t.featured_at DESC NULLS LAST, t.id DESC`
+    );
+
+    res.json({
+      turfs: result.rows.map((row) => ({
+        ...row,
+        price_per_hour: Number(row.price_per_hour),
+        is_featured: Boolean(row.is_featured),
+        featured_at: row.featured_at ?? null,
+      })),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// PATCH /admin/turfs/:id/featured — manually feature or unfeature any turf on the homepage
+router.patch('/turfs/:id/featured', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  const turfId = parsePositiveIntId(req.params.id);
+  if (!turfId) {
+    res.status(400).json({ error: 'Invalid turf ID.' });
+    return;
+  }
+
+  const parsed = toggleFeaturedSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: 'Validation failed.',
+      details: formatZodError(parsed.error),
+    });
+    return;
+  }
+
+  try {
+    const result = await query<TurfRow>(
+      `UPDATE turfs
+       SET is_featured = $1,
+           featured_at = CASE WHEN $1 THEN NOW() ELSE NULL END
+       WHERE id = $2
+       RETURNING id, owner_id, name, area, size, price_per_hour, open_hour, close_hour,
+                 description, image_url, is_featured, featured_at, created_at`,
+      [parsed.data.is_featured, turfId]
+    );
+
+    const turf = result.rows[0];
+    if (!turf) {
+      res.status(404).json({ error: 'Turf not found.' });
+      return;
+    }
+
+    res.json({
+      turf: {
+        ...turf,
+        price_per_hour: Number(turf.price_per_hour),
+        is_featured: Boolean(turf.is_featured),
+        featured_at: turf.featured_at ?? null,
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// GET /admin/feature-requests — review incoming owner feature requests
+router.get('/feature-requests', async (_req: Request, res: Response, next: NextFunction): Promise<void> => {
+  try {
+    const result = await query<FeatureRequestDTO>(
+      `SELECT fr.id, fr.owner_id, fr.turf_id, fr.request_type, fr.message,
+              fr.status, fr.admin_note, fr.created_at, fr.updated_at,
+              u.name AS owner_name, u.email AS owner_email, u.avatar_url AS owner_avatar_url,
+              u.is_flagged AS owner_is_flagged, u.is_featured AS owner_is_featured,
+              t.name AS turf_name, t.area AS turf_area, t.is_featured AS turf_is_featured,
+              (SELECT COUNT(*)::int FROM request_messages rm WHERE rm.request_id = fr.id) AS message_count,
+              (SELECT rm.body FROM request_messages rm WHERE rm.request_id = fr.id ORDER BY rm.created_at DESC, rm.id DESC LIMIT 1) AS last_message
+       FROM feature_requests fr
+       JOIN users u ON u.id = fr.owner_id
+       LEFT JOIN turfs t ON t.id = fr.turf_id
+       ORDER BY
+         CASE fr.status WHEN 'Pending' THEN 0 WHEN 'Approved' THEN 1 ELSE 2 END,
+         fr.updated_at DESC, fr.id DESC`
+    );
+
+    res.json({ requests: result.rows });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// PATCH /admin/feature-requests/:id — approve or reject (auto-features turf/owner on approval)
+router.patch('/feature-requests/:id', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  const requestId = parsePositiveIntId(req.params.id);
+  if (!requestId) {
+    res.status(400).json({ error: 'Invalid request ID.' });
+    return;
+  }
+
+  const parsed = reviewRequestSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: 'Validation failed.',
+      details: formatZodError(parsed.error),
+    });
+    return;
+  }
+
+  try {
+    const existingRes = await query<{
+      id: number;
+      owner_id: number;
+      turf_id: number | null;
+      request_type: 'turf' | 'profile';
+    }>(
+      'SELECT id, owner_id, turf_id, request_type FROM feature_requests WHERE id = $1',
+      [requestId]
+    );
+    const fr = existingRes.rows[0];
+    if (!fr) {
+      res.status(404).json({ error: 'Request not found.' });
+      return;
+    }
+
+    const updatedRes = await query<FeatureRequestDTO>(
+      `UPDATE feature_requests
+       SET status = $1,
+           admin_note = $2,
+           updated_at = NOW()
+       WHERE id = $3
+       RETURNING id, owner_id, turf_id, request_type, message, status, admin_note, created_at, updated_at`,
+      [parsed.data.status, parsed.data.admin_note?.trim() || null, requestId]
+    );
+
+    if (parsed.data.status === 'Approved') {
+      if (fr.request_type === 'turf' && fr.turf_id) {
+        await query(
+          `UPDATE turfs SET is_featured = TRUE, featured_at = NOW() WHERE id = $1`,
+          [fr.turf_id]
+        );
+      } else if (fr.request_type === 'profile') {
+        await query(
+          `UPDATE users SET is_featured = TRUE WHERE id = $1`,
+          [fr.owner_id]
+        );
+      }
+    }
+
+    res.json({ request: updatedRes.rows[0] });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// GET /admin/feature-requests/:id/messages
+router.get('/feature-requests/:id/messages', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  const requestId = parsePositiveIntId(req.params.id);
+  if (!requestId) {
+    res.status(400).json({ error: 'Invalid request ID.' });
+    return;
+  }
+
+  try {
+    const existsRes = await query<{ id: number }>(
+      'SELECT id FROM feature_requests WHERE id = $1',
+      [requestId]
+    );
+    if (existsRes.rows.length === 0) {
+      res.status(404).json({ error: 'Request not found.' });
+      return;
+    }
+
+    const messagesRes = await query<RequestMessageDTO>(
+      `SELECT rm.id, rm.request_id, rm.sender_id, rm.sender_role,
+              u.name AS sender_name, rm.body, rm.created_at
+       FROM request_messages rm
+       JOIN users u ON u.id = rm.sender_id
+       WHERE rm.request_id = $1
+       ORDER BY rm.created_at ASC, rm.id ASC`,
+      [requestId]
+    );
+
+    res.json({ messages: messagesRes.rows });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /admin/feature-requests/:id/messages — admin replies to owner
+router.post('/feature-requests/:id/messages', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  if (!req.user) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+
+  const requestId = parsePositiveIntId(req.params.id);
+  if (!requestId) {
+    res.status(400).json({ error: 'Invalid request ID.' });
+    return;
+  }
+
+  const parsed = sendMessageSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: 'Reply cannot be empty.',
+      details: formatZodError(parsed.error),
+    });
+    return;
+  }
+
+  try {
+    const existsRes = await query<{ id: number }>(
+      'SELECT id FROM feature_requests WHERE id = $1',
+      [requestId]
+    );
+    if (existsRes.rows.length === 0) {
+      res.status(404).json({ error: 'Request not found.' });
+      return;
+    }
+
+    const inserted = await query<RequestMessageDTO>(
+      `INSERT INTO request_messages (request_id, sender_id, sender_role, body)
+       VALUES ($1, $2, 'admin', $3)
+       RETURNING id, request_id, sender_id, sender_role, body, created_at`,
+      [requestId, req.user.id, parsed.data.body]
+    );
+
+    await query(
+      `UPDATE feature_requests SET updated_at = NOW() WHERE id = $1`,
+      [requestId]
+    );
+
+    res.status(201).json({
+      message: {
+        ...inserted.rows[0]!,
+        sender_name: req.user.name,
+      },
+    });
   } catch (err) {
     next(err);
   }
@@ -177,17 +481,28 @@ router.get('/stats', async (_req: Request, res: Response, next: NextFunction): P
       total_players: number;
       total_owners: number;
       blocked_users: number;
+      flagged_users: number;
     }>(
       `SELECT
          COUNT(*)::int AS total_users,
          COUNT(*) FILTER (WHERE role = 'player')::int AS total_players,
          COUNT(*) FILTER (WHERE role = 'owner')::int AS total_owners,
-         COUNT(*) FILTER (WHERE is_blocked = TRUE)::int AS blocked_users
+         COUNT(*) FILTER (WHERE is_blocked = TRUE)::int AS blocked_users,
+         COUNT(*) FILTER (WHERE is_flagged = TRUE)::int AS flagged_users
        FROM users`
     );
 
-    const turfsResult = await query<{ total_turfs: number }>(
-      `SELECT COUNT(*)::int AS total_turfs FROM turfs`
+    const turfsResult = await query<{ total_turfs: number; featured_turfs: number }>(
+      `SELECT
+         COUNT(*)::int AS total_turfs,
+         COUNT(*) FILTER (WHERE is_featured = TRUE)::int AS featured_turfs
+       FROM turfs`
+    );
+
+    const requestsResult = await query<{ pending_requests: number }>(
+      `SELECT COUNT(*)::int AS pending_requests
+       FROM feature_requests
+       WHERE status = 'Pending'`
     );
 
     const bookingsResult = await query<{
@@ -215,6 +530,7 @@ router.get('/stats', async (_req: Request, res: Response, next: NextFunction): P
     );
 
     const u = usersResult.rows[0];
+    const t = turfsResult.rows[0];
     const b = bookingsResult.rows[0];
     const p = paymentsResult.rows[0];
 
@@ -223,7 +539,10 @@ router.get('/stats', async (_req: Request, res: Response, next: NextFunction): P
       totalPlayers: u?.total_players ?? 0,
       totalOwners: u?.total_owners ?? 0,
       blockedUsers: u?.blocked_users ?? 0,
-      totalTurfs: turfsResult.rows[0]?.total_turfs ?? 0,
+      flaggedUsers: u?.flagged_users ?? 0,
+      pendingFeatureRequests: requestsResult.rows[0]?.pending_requests ?? 0,
+      featuredTurfs: t?.featured_turfs ?? 0,
+      totalTurfs: t?.total_turfs ?? 0,
       totalBookings: b?.total_bookings ?? 0,
       activeBookings: b?.active_bookings ?? 0,
       completedBookings: b?.completed_bookings ?? 0,
