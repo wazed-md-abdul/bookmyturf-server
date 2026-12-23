@@ -33,6 +33,14 @@ router.post('/', verifyToken, verifyRole('player'), async (req: Request, res: Re
     return;
   }
 
+  if (!req.user.profile_completed) {
+    res.status(403).json({
+      error: 'Please complete your profile (name, phone number, and city) before booking a turf.',
+      code: 'PROFILE_INCOMPLETE',
+    });
+    return;
+  }
+
   const parsed = createBookingSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({

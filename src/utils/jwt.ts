@@ -60,6 +60,13 @@ export function toSafeUser(user: SafeUser | UserRow): SafeUser {
     name: user.name,
     email: user.email,
     role: user.role,
+    avatar_url: user.avatar_url ?? null,
+    phone: user.phone ?? null,
+    city: user.city ?? null,
+    bio: user.bio ?? '',
+    preferred_position: user.preferred_position ?? null,
+    business_name: user.business_name ?? null,
+    profile_completed: Boolean(user.profile_completed),
     is_blocked: user.is_blocked,
     created_at: user.created_at,
   };

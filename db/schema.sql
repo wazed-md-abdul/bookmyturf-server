@@ -9,9 +9,25 @@ CREATE TABLE IF NOT EXISTS users (
   google_id VARCHAR(255) UNIQUE,
   role VARCHAR(20) NOT NULL DEFAULT 'player'
     CHECK (role IN ('player', 'owner', 'admin')),
+  avatar_url TEXT,
+  phone VARCHAR(30),
+  city VARCHAR(80),
+  bio TEXT NOT NULL DEFAULT '',
+  preferred_position VARCHAR(40),
+  business_name VARCHAR(120),
+  profile_completed BOOLEAN NOT NULL DEFAULT FALSE,
   is_blocked BOOLEAN NOT NULL DEFAULT FALSE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Safe migrations for existing databases
+ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_url TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS phone VARCHAR(30);
+ALTER TABLE users ADD COLUMN IF NOT EXISTS city VARCHAR(80);
+ALTER TABLE users ADD COLUMN IF NOT EXISTS bio TEXT NOT NULL DEFAULT '';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS preferred_position VARCHAR(40);
+ALTER TABLE users ADD COLUMN IF NOT EXISTS business_name VARCHAR(120);
+ALTER TABLE users ADD COLUMN IF NOT EXISTS profile_completed BOOLEAN NOT NULL DEFAULT FALSE;
 
 CREATE TABLE IF NOT EXISTS turfs (
   id SERIAL PRIMARY KEY,

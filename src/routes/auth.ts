@@ -31,6 +31,55 @@ const googleSchema = z.object({
   idToken: z.string().min(1, 'Google ID token is required'),
 });
 
+const USER_SAFE_COLS =
+  'id, name, email, role, avatar_url, phone, city, bio, preferred_position, business_name, profile_completed, is_blocked, created_at';
+
+const USER_AUTH_COLS =
+  'id, name, email, password_hash, google_id, role, avatar_url, phone, city, bio, preferred_position, business_name, profile_completed, is_blocked, created_at';
+
+function isValidAvatarUrl(value: string): boolean {
+  if (value === '') return true;
+  if (/^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(value)) {
+    return value.length <= 700_000;
+  }
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+const updateProfileSchema = z.object({
+  name: z
+    .string()
+    .trim()
+    .min(2, 'Name must be at least 2 characters')
+    .max(120, 'Name is too long'),
+  phone: z
+    .string()
+    .trim()
+    .min(7, 'Please enter a valid phone number')
+    .max(30, 'Phone number is too long')
+    .regex(/^[+\d\s()-]+$/, 'Phone number can only include digits, spaces, +, -, and ()'),
+  city: z
+    .string()
+    .trim()
+    .min(2, 'Please enter your city or area')
+    .max(80, 'City or area is too long'),
+  avatar_url: z
+    .string()
+    .trim()
+    .refine(isValidAvatarUrl, {
+      message: 'Profile picture must be a valid image link or uploaded JPG/PNG/WebP image (under 500 KB).',
+    })
+    .nullable()
+    .optional(),
+  bio: z.string().trim().max(400, 'Bio must be 400 characters or fewer').optional(),
+  preferred_position: z.string().trim().max(40, 'Position is too long').nullable().optional(),
+  business_name: z.string().trim().max(120, 'Business name is too long').nullable().optional(),
+});
+
 // POST /auth/register
 router.post('/register', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   const parsed = registerSchema.safeParse(req.body);
@@ -57,7 +106,7 @@ router.post('/register', async (req: Request, res: Response, next: NextFunction)
     const result = await query<SafeUser>(
       `INSERT INTO users (name, email, password_hash, role)
        VALUES ($1, $2, $3, 'player')
-       RETURNING id, name, email, role, is_blocked, created_at`,
+       RETURNING ${USER_SAFE_COLS}`,
       [name, email, passwordHash]
     );
 
@@ -95,7 +144,7 @@ router.post('/login', async (req: Request, res: Response, next: NextFunction): P
 
   try {
     const result = await query<UserRow>(
-      `SELECT id, name, email, password_hash, google_id, role, is_blocked, created_at
+      `SELECT ${USER_AUTH_COLS}
        FROM users
        WHERE email = $1`,
       [email]
@@ -164,20 +213,25 @@ router.post('/google', async (req: Request, res: Response, next: NextFunction): 
   const email = payload.email.trim().toLowerCase();
   const fallbackName = email.split('@')[0] ?? 'Player';
   const name = (payload.name || fallbackName).slice(0, 120);
+  const picture =
+    typeof payload.picture === 'string' && /^https?:\/\//i.test(payload.picture)
+      ? payload.picture
+      : null;
 
   try {
     const byGoogle = await query<UserRow>(
-      `SELECT id, name, email, password_hash, google_id, role, is_blocked, created_at
+      `SELECT ${USER_AUTH_COLS}
        FROM users
        WHERE google_id = $1`,
       [googleId]
     );
 
     let user: SafeUser | UserRow | undefined = byGoogle.rows[0];
+    let isNewUser = false;
 
     if (!user) {
       const byEmail = await query<UserRow>(
-        `SELECT id, name, email, password_hash, google_id, role, is_blocked, created_at
+        `SELECT ${USER_AUTH_COLS}
          FROM users
          WHERE email = $1`,
         [email]
@@ -194,20 +248,22 @@ router.post('/google', async (req: Request, res: Response, next: NextFunction): 
 
         const updated = await query<SafeUser>(
           `UPDATE users
-           SET google_id = $1
-           WHERE id = $2
-           RETURNING id, name, email, role, is_blocked, created_at`,
-          [googleId, existing.id]
+           SET google_id = $1,
+               avatar_url = COALESCE(avatar_url, $2)
+           WHERE id = $3
+           RETURNING ${USER_SAFE_COLS}`,
+          [googleId, picture, existing.id]
         );
         user = updated.rows[0];
       } else {
         const inserted = await query<SafeUser>(
-          `INSERT INTO users (name, email, password_hash, google_id, role)
-           VALUES ($1, $2, NULL, $3, 'player')
-           RETURNING id, name, email, role, is_blocked, created_at`,
-          [name, email, googleId]
+          `INSERT INTO users (name, email, password_hash, google_id, role, avatar_url, profile_completed)
+           VALUES ($1, $2, NULL, $3, 'player', $4, FALSE)
+           RETURNING ${USER_SAFE_COLS}`,
+          [name, email, googleId, picture]
         );
         user = inserted.rows[0];
+        isNewUser = true;
       }
     }
 
@@ -224,7 +280,88 @@ router.post('/google', async (req: Request, res: Response, next: NextFunction): 
     const token = signToken(user);
     setAuthCookie(res, token);
 
-    res.json({ user: toSafeUser(user) });
+    res.json({ user: toSafeUser(user), isNewUser });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// PATCH /auth/profile — update signed-in user's own profile (any role)
+router.patch('/profile', verifyToken, async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  if (!req.user) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+
+  const parsed = updateProfileSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: 'Please check your profile details.',
+      details: formatZodError(parsed.error),
+    });
+    return;
+  }
+
+  const data = parsed.data;
+  const avatarValue =
+    data.avatar_url === undefined
+      ? req.user.avatar_url
+      : data.avatar_url === '' || data.avatar_url === null
+        ? null
+        : data.avatar_url;
+  const bioValue = data.bio === undefined ? req.user.bio : data.bio;
+  const positionValue =
+    data.preferred_position === undefined
+      ? req.user.preferred_position
+      : data.preferred_position === '' || data.preferred_position === null
+        ? null
+        : data.preferred_position;
+  const businessValue =
+    data.business_name === undefined
+      ? req.user.business_name
+      : data.business_name === '' || data.business_name === null
+        ? null
+        : data.business_name;
+
+  // Profile counts as complete once required details (name, phone, city) are saved
+  const profileCompleted = Boolean(data.name.trim() && data.phone.trim() && data.city.trim());
+
+  try {
+    const result = await query<SafeUser>(
+      `UPDATE users
+       SET name = $1,
+           phone = $2,
+           city = $3,
+           avatar_url = $4,
+           bio = $5,
+           preferred_position = $6,
+           business_name = $7,
+           profile_completed = $8
+       WHERE id = $9
+       RETURNING ${USER_SAFE_COLS}`,
+      [
+        data.name,
+        data.phone,
+        data.city,
+        avatarValue,
+        bioValue,
+        positionValue,
+        businessValue,
+        profileCompleted,
+        req.user.id,
+      ]
+    );
+
+    const updated = result.rows[0];
+    if (!updated) {
+      res.status(404).json({ error: 'Account not found.' });
+      return;
+    }
+
+    res.json({
+      user: toSafeUser(updated),
+      message: 'Your profile has been updated.',
+    });
   } catch (err) {
     next(err);
   }

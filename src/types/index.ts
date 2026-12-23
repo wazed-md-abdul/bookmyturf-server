@@ -26,6 +26,13 @@ export interface UserRow {
   password_hash: string | null;
   google_id: string | null;
   role: Role;
+  avatar_url: string | null;
+  phone: string | null;
+  city: string | null;
+  bio: string;
+  preferred_position: string | null;
+  business_name: string | null;
+  profile_completed: boolean;
   is_blocked: boolean;
   created_at: Date;
 }
@@ -35,6 +42,13 @@ export interface SafeUser {
   name: string;
   email: string;
   role: Role;
+  avatar_url: string | null;
+  phone: string | null;
+  city: string | null;
+  bio: string;
+  preferred_position: string | null;
+  business_name: string | null;
+  profile_completed: boolean;
   is_blocked: boolean;
   created_at: Date;
 }

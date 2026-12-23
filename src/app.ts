@@ -34,6 +34,8 @@ app.use(
 
 // Stripe webhook needs the unparsed raw body to verify the signature header
 app.use('/payments/ipn', express.raw({ type: 'application/json' }));
+// Profile route allows up to 1mb so resized avatar uploads fit safely
+app.use('/auth/profile', express.json({ limit: '1mb' }));
 app.use(express.json({ limit: '100kb' }));
 app.use(express.urlencoded({ extended: true }));
 app.use(cookieParser());
