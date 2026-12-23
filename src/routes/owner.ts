@@ -9,6 +9,7 @@ import {
   type FeatureRequestDTO,
   type OwnerStats,
   type RequestMessageDTO,
+  type TurfImageDTO,
   type TurfRow,
 } from '../types/index.js';
 import { expirePendingBookings, formatBookingRow, parsePositiveIntId } from '../utils/bookings.js';
@@ -110,12 +111,31 @@ router.get('/turfs', async (req: Request, res: Response, next: NextFunction): Pr
       [req.user.id]
     );
 
+    const turfIds = result.rows.map((r) => r.id);
+    const imagesByTurf = new Map<number, TurfImageDTO[]>();
+
+    if (turfIds.length > 0) {
+      const imgsRes = await query<TurfImageDTO>(
+        `SELECT id, turf_id, url, public_id, sort_order, created_at
+         FROM turf_images
+         WHERE turf_id = ANY($1::int[])
+         ORDER BY sort_order ASC, id ASC`,
+        [turfIds]
+      );
+      for (const img of imgsRes.rows) {
+        const list = imagesByTurf.get(img.turf_id) ?? [];
+        list.push(img);
+        imagesByTurf.set(img.turf_id, list);
+      }
+    }
+
     res.json({
       turfs: result.rows.map((row) => ({
         ...row,
         price_per_hour: Number(row.price_per_hour),
         is_featured: Boolean(row.is_featured),
         featured_at: row.featured_at ?? null,
+        images: imagesByTurf.get(row.id) ?? [],
       })),
     });
   } catch (err) {

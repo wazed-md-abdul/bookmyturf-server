@@ -1,16 +1,23 @@
 import { Router, type NextFunction, type Request, type Response } from 'express';
 import { z } from 'zod';
-import { query } from '../db/index.js';
+import { query, pool } from '../db/index.js';
 import { verifyRole, verifyToken } from '../middleware/auth.js';
 import { isPgErrorWithCode } from '../middleware/errorHandler.js';
+import { imageUpload } from '../middleware/upload.js';
 import {
   SORT_KEYS,
   type BookingStatus,
   type TurfDTO,
+  type TurfImageDTO,
   type TurfRow,
   type TurfSlot,
   type TurfSortKey,
 } from '../types/index.js';
+import {
+  deleteCloudinaryAsset,
+  isCloudinaryConfigured,
+  uploadImageBufferToWebp,
+} from '../utils/cloudinary.js';
 import {
   formatHourLabel,
   isValidCalendarDate,
@@ -103,6 +110,40 @@ const UPDATABLE_COLUMNS: Record<UpdatableField, string> = {
 function escapeLike(text: string): string {
   return text.replace(/[\\%_]/g, '\\$&');
 }
+
+async function getTurfImages(turfId: number): Promise<TurfImageDTO[]> {
+  const res = await query<TurfImageDTO>(
+    `SELECT id, turf_id, url, public_id, sort_order, created_at
+     FROM turf_images
+     WHERE turf_id = $1
+     ORDER BY sort_order ASC, id ASC`,
+    [turfId]
+  );
+  return res.rows;
+}
+
+/**
+ * Keep turfs.image_url synced to the first image in turf_images so listing cards
+ * always show the owner's chosen #1 cover photo.
+ */
+async function syncTurfCoverImage(turfId: number): Promise<void> {
+  const firstRes = await query<{ url: string }>(
+    `SELECT url
+     FROM turf_images
+     WHERE turf_id = $1
+     ORDER BY sort_order ASC, id ASC
+     LIMIT 1`,
+    [turfId]
+  );
+  const coverUrl = firstRes.rows[0]?.url ?? null;
+  await query('UPDATE turfs SET image_url = $1 WHERE id = $2', [coverUrl, turfId]);
+}
+
+const reorderImagesSchema = z.object({
+  imageIds: z
+    .array(z.coerce.number().int().positive())
+    .min(1, 'Provide at least one image ID'),
+});
 
 function formatTurf(row: TurfRow): TurfDTO {
   return {
@@ -264,7 +305,8 @@ router.get('/:id', async (req: Request, res: Response, next: NextFunction): Prom
       return;
     }
 
-    res.json({ turf: formatTurf(turf) });
+    const images = await getTurfImages(turf.id);
+    res.json({ turf: { ...formatTurf(turf), images } });
   } catch (err) {
     next(err);
   }
@@ -529,7 +571,17 @@ router.delete(
         return;
       }
 
+      const imgsRes = await query<{ public_id: string }>(
+        'SELECT public_id FROM turf_images WHERE turf_id = $1',
+        [turfId]
+      );
+
       await query('DELETE FROM turfs WHERE id = $1 AND owner_id = $2', [turfId, req.user.id]);
+
+      // Remove deleted turf's images from Cloudinary after DB delete succeeds
+      for (const img of imgsRes.rows) {
+        await deleteCloudinaryAsset(img.public_id);
+      }
 
       res.json({ message: 'Turf deleted successfully.', id: turfId });
     } catch (err) {
@@ -540,6 +592,245 @@ router.delete(
         });
         return;
       }
+      next(err);
+    }
+  }
+);
+
+// POST /turfs/:id/images — upload multiple images for a turf via Cloudinary (auto WebP)
+router.post(
+  '/:id/images',
+  verifyToken,
+  verifyRole('owner'),
+  imageUpload.array('images', 10),
+  async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    if (!req.user) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+
+    if (!isCloudinaryConfigured()) {
+      res.status(503).json({
+        error:
+          'Cloudinary is not configured yet. Set CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and CLOUDINARY_API_SECRET in server/.env.',
+      });
+      return;
+    }
+
+    const turfId = parsePositiveIntId(req.params.id);
+    if (!turfId) {
+      res.status(400).json({ error: 'Invalid turf ID.' });
+      return;
+    }
+
+    const files = Array.isArray(req.files) ? req.files : [];
+    if (files.length === 0) {
+      res.status(400).json({ error: 'Please select at least one image to upload.' });
+      return;
+    }
+
+    try {
+      const turfRes = await query<{ id: number; owner_id: number }>(
+        'SELECT id, owner_id FROM turfs WHERE id = $1',
+        [turfId]
+      );
+      const turf = turfRes.rows[0];
+      if (!turf) {
+        res.status(404).json({ error: 'Turf not found.' });
+        return;
+      }
+      if (turf.owner_id !== req.user.id) {
+        res.status(403).json({ error: 'Forbidden: you can only manage images for your own turfs.' });
+        return;
+      }
+
+      const maxOrderRes = await query<{ max_order: number }>(
+        'SELECT COALESCE(MAX(sort_order), -1)::int AS max_order FROM turf_images WHERE turf_id = $1',
+        [turfId]
+      );
+      let nextOrder = (maxOrderRes.rows[0]?.max_order ?? -1) + 1;
+
+      const uploadedAssets = await Promise.all(
+        files.map((file) =>
+          uploadImageBufferToWebp(file.buffer, {
+            folder: `bookmyturf/turfs/${turfId}`,
+          })
+        )
+      );
+
+      for (const asset of uploadedAssets) {
+        await query(
+          `INSERT INTO turf_images (turf_id, url, public_id, sort_order)
+           VALUES ($1, $2, $3, $4)`,
+          [turfId, asset.url, asset.publicId, nextOrder]
+        );
+        nextOrder += 1;
+      }
+
+      await syncTurfCoverImage(turfId);
+      const images = await getTurfImages(turfId);
+
+      res.status(201).json({ images });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+// PATCH /turfs/:id/images/reorder — reorder gallery images (first image becomes cover)
+router.patch(
+  '/:id/images/reorder',
+  verifyToken,
+  verifyRole('owner'),
+  async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    if (!req.user) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+
+    const turfId = parsePositiveIntId(req.params.id);
+    if (!turfId) {
+      res.status(400).json({ error: 'Invalid turf ID.' });
+      return;
+    }
+
+    const parsed = reorderImagesSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'Validation failed.',
+        details: formatZodError(parsed.error),
+      });
+      return;
+    }
+
+    const { imageIds } = parsed.data;
+    const uniqueIds = new Set(imageIds);
+    if (uniqueIds.size !== imageIds.length) {
+      res.status(400).json({ error: 'imageIds must not contain duplicates.' });
+      return;
+    }
+
+    try {
+      const turfRes = await query<{ id: number; owner_id: number }>(
+        'SELECT id, owner_id FROM turfs WHERE id = $1',
+        [turfId]
+      );
+      const turf = turfRes.rows[0];
+      if (!turf) {
+        res.status(404).json({ error: 'Turf not found.' });
+        return;
+      }
+      if (turf.owner_id !== req.user.id) {
+        res.status(403).json({ error: 'Forbidden: you can only reorder images for your own turfs.' });
+        return;
+      }
+
+      const existingRes = await query<{ id: number }>(
+        'SELECT id FROM turf_images WHERE turf_id = $1',
+        [turfId]
+      );
+      const existingIds = new Set(existingRes.rows.map((row) => row.id));
+
+      if (
+        existingIds.size !== imageIds.length ||
+        !imageIds.every((id) => existingIds.has(id))
+      ) {
+        res.status(400).json({
+          error: 'imageIds must include every image currently belonging to this turf.',
+        });
+        return;
+      }
+
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        for (let idx = 0; idx < imageIds.length; idx += 1) {
+          await client.query(
+            `UPDATE turf_images SET sort_order = $1 WHERE id = $2 AND turf_id = $3`,
+            [idx, imageIds[idx], turfId]
+          );
+        }
+        await client.query('COMMIT');
+      } catch (err) {
+        await client.query('ROLLBACK');
+        throw err;
+      } finally {
+        client.release();
+      }
+
+      await syncTurfCoverImage(turfId);
+      const images = await getTurfImages(turfId);
+
+      res.json({ images });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+// DELETE /turfs/:id/images/:imageId — delete an image from both DB and Cloudinary
+router.delete(
+  '/:id/images/:imageId',
+  verifyToken,
+  verifyRole('owner'),
+  async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    if (!req.user) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+
+    const turfId = parsePositiveIntId(req.params.id);
+    const imageId = parsePositiveIntId(req.params.imageId);
+    if (!turfId || !imageId) {
+      res.status(400).json({ error: 'Invalid turf or image ID.' });
+      return;
+    }
+
+    try {
+      const turfRes = await query<{ id: number; owner_id: number }>(
+        'SELECT id, owner_id FROM turfs WHERE id = $1',
+        [turfId]
+      );
+      const turf = turfRes.rows[0];
+      if (!turf) {
+        res.status(404).json({ error: 'Turf not found.' });
+        return;
+      }
+      if (turf.owner_id !== req.user.id) {
+        res.status(403).json({ error: 'Forbidden: you can only delete images for your own turfs.' });
+        return;
+      }
+
+      const deletedRes = await query<{ id: number; public_id: string }>(
+        `DELETE FROM turf_images
+         WHERE id = $1 AND turf_id = $2
+         RETURNING id, public_id`,
+        [imageId, turfId]
+      );
+      const deleted = deletedRes.rows[0];
+      if (!deleted) {
+        res.status(404).json({ error: 'Image not found.' });
+        return;
+      }
+
+      await deleteCloudinaryAsset(deleted.public_id);
+
+      // Re-index remaining images cleanly (0, 1, 2, ...)
+      const remaining = await getTurfImages(turfId);
+      for (let idx = 0; idx < remaining.length; idx += 1) {
+        if (remaining[idx]!.sort_order !== idx) {
+          await query('UPDATE turf_images SET sort_order = $1 WHERE id = $2', [
+            idx,
+            remaining[idx]!.id,
+          ]);
+        }
+      }
+
+      await syncTurfCoverImage(turfId);
+      const images = await getTurfImages(turfId);
+
+      res.json({ images });
+    } catch (err) {
       next(err);
     }
   }

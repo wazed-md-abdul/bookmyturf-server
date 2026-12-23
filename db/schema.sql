@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS users (
 
 -- Safe migrations for existing databases
 ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_url TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_public_id VARCHAR(255);
 ALTER TABLE users ADD COLUMN IF NOT EXISTS phone VARCHAR(30);
 ALTER TABLE users ADD COLUMN IF NOT EXISTS city VARCHAR(80);
 ALTER TABLE users ADD COLUMN IF NOT EXISTS bio TEXT NOT NULL DEFAULT '';
@@ -56,6 +57,19 @@ CREATE TABLE IF NOT EXISTS turfs (
 
 ALTER TABLE turfs ADD COLUMN IF NOT EXISTS is_featured BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE turfs ADD COLUMN IF NOT EXISTS featured_at TIMESTAMPTZ;
+
+-- Multiple ordered turf images stored in Cloudinary (auto-converted to WebP)
+CREATE TABLE IF NOT EXISTS turf_images (
+  id SERIAL PRIMARY KEY,
+  turf_id INTEGER NOT NULL REFERENCES turfs(id) ON DELETE CASCADE,
+  url TEXT NOT NULL,
+  public_id VARCHAR(255) NOT NULL,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_turf_images_turf_order
+  ON turf_images (turf_id, sort_order, id);
 
 CREATE TABLE IF NOT EXISTS bookings (
   id SERIAL PRIMARY KEY,

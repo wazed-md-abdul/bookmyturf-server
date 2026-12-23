@@ -38,6 +38,23 @@ export function errorHandler(
     return;
   }
 
+  // Multer upload errors (file size, too many files, unsupported type)
+  if (err.name === 'MulterError') {
+    const msg =
+      err.code === 'LIMIT_FILE_SIZE'
+        ? 'Each image must be 10 MB or smaller.'
+        : err.code === 'LIMIT_FILE_COUNT'
+          ? 'You can upload up to 10 images at a time.'
+          : err.message;
+    res.status(400).json({ error: msg });
+    return;
+  }
+
+  if (err.message === 'Only image files (JPG, PNG, WebP, GIF, AVIF) are allowed.') {
+    res.status(400).json({ error: err.message });
+    return;
+  }
+
   // PostgreSQL error codes
   if (err.code === '23505') {
     res.status(409).json({ error: 'A record with these details already exists.' });

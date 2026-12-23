@@ -27,6 +27,7 @@ export interface UserRow {
   google_id: string | null;
   role: Role;
   avatar_url: string | null;
+  avatar_public_id?: string | null;
   phone: string | null;
   city: string | null;
   bio: string;
@@ -47,6 +48,7 @@ export interface SafeUser {
   email: string;
   role: Role;
   avatar_url: string | null;
+  avatar_public_id?: string | null;
   phone: string | null;
   city: string | null;
   bio: string;
@@ -85,6 +87,15 @@ export interface TurfRow {
   created_at: Date;
 }
 
+export interface TurfImageDTO {
+  id: number;
+  turf_id: number;
+  url: string;
+  public_id: string;
+  sort_order: number;
+  created_at: Date;
+}
+
 export interface TurfDTO {
   id: number;
   owner_id: number;
@@ -97,6 +108,7 @@ export interface TurfDTO {
   close_hour: number;
   description: string;
   image_url: string | null;
+  images?: TurfImageDTO[];
   is_featured: boolean;
   featured_at: Date | null;
   created_at: Date;

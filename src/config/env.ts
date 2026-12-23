@@ -23,6 +23,9 @@ const envSchema = z.object({
     .toLowerCase()
     .regex(/^[a-z]{3}$/, 'STRIPE_CURRENCY must be a 3-letter currency code')
     .default('bdt'),
+  CLOUDINARY_CLOUD_NAME: z.string().optional().default(''),
+  CLOUDINARY_API_KEY: z.string().optional().default(''),
+  CLOUDINARY_API_SECRET: z.string().optional().default(''),
 });
 
 const parsed = envSchema.safeParse(process.env);
@@ -53,6 +56,9 @@ export interface AppEnv {
   STRIPE_SECRET_KEY: string;
   STRIPE_WEBHOOK_SECRET: string;
   STRIPE_CURRENCY: string;
+  CLOUDINARY_CLOUD_NAME: string;
+  CLOUDINARY_API_KEY: string;
+  CLOUDINARY_API_SECRET: string;
   IS_PRODUCTION: boolean;
 }
 

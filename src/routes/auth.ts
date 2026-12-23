@@ -6,7 +6,13 @@ import { env } from '../config/env.js';
 import { query } from '../db/index.js';
 import { verifyToken } from '../middleware/auth.js';
 import { isPgErrorWithCode } from '../middleware/errorHandler.js';
+import { imageUpload } from '../middleware/upload.js';
 import type { SafeUser, UserRow } from '../types/index.js';
+import {
+  deleteCloudinaryAsset,
+  isCloudinaryConfigured,
+  uploadImageBufferToWebp,
+} from '../utils/cloudinary.js';
 import { clearAuthCookie, setAuthCookie, signToken, toSafeUser } from '../utils/jwt.js';
 import { formatZodError } from '../utils/validation.js';
 
@@ -286,6 +292,71 @@ router.post('/google', async (req: Request, res: Response, next: NextFunction): 
   }
 });
 
+// POST /auth/profile/avatar — upload profile picture to Cloudinary (auto-converted to WebP)
+router.post(
+  '/profile/avatar',
+  verifyToken,
+  imageUpload.single('image'),
+  async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    if (!req.user) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+
+    if (!isCloudinaryConfigured()) {
+      res.status(503).json({
+        error:
+          'Cloudinary is not configured yet. Set CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and CLOUDINARY_API_SECRET in server/.env.',
+      });
+      return;
+    }
+
+    if (!req.file?.buffer) {
+      res.status(400).json({ error: 'Please choose an image file to upload.' });
+      return;
+    }
+
+    try {
+      const oldRes = await query<{ avatar_public_id: string | null }>(
+        'SELECT avatar_public_id FROM users WHERE id = $1',
+        [req.user.id]
+      );
+      const oldPublicId = oldRes.rows[0]?.avatar_public_id ?? null;
+
+      const uploaded = await uploadImageBufferToWebp(req.file.buffer, {
+        folder: 'bookmyturf/avatars',
+        isAvatar: true,
+      });
+
+      const updatedRes = await query<SafeUser>(
+        `UPDATE users
+         SET avatar_url = $1,
+             avatar_public_id = $2
+         WHERE id = $3
+         RETURNING ${USER_SAFE_COLS}`,
+        [uploaded.url, uploaded.publicId, req.user.id]
+      );
+
+      if (oldPublicId && oldPublicId !== uploaded.publicId) {
+        await deleteCloudinaryAsset(oldPublicId);
+      }
+
+      const updated = updatedRes.rows[0];
+      if (!updated) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+
+      res.json({
+        user: toSafeUser(updated),
+        url: uploaded.url,
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
 // PATCH /auth/profile — update signed-in user's own profile (any role)
 router.patch('/profile', verifyToken, async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   if (!req.user) {
@@ -327,6 +398,19 @@ router.patch('/profile', verifyToken, async (req: Request, res: Response, next: 
   const profileCompleted = Boolean(data.name.trim() && data.phone.trim() && data.city.trim());
 
   try {
+    // Clean up old Cloudinary avatar if the user removed or replaced it manually
+    if (data.avatar_url !== undefined && avatarValue !== req.user.avatar_url) {
+      const oldRes = await query<{ avatar_public_id: string | null }>(
+        'SELECT avatar_public_id FROM users WHERE id = $1',
+        [req.user.id]
+      );
+      const oldPublicId = oldRes.rows[0]?.avatar_public_id ?? null;
+      if (oldPublicId) {
+        await deleteCloudinaryAsset(oldPublicId);
+        await query('UPDATE users SET avatar_public_id = NULL WHERE id = $1', [req.user.id]);
+      }
+    }
+
     const result = await query<SafeUser>(
       `UPDATE users
        SET name = $1,
