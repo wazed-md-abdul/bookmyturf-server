@@ -14,6 +14,7 @@ import {
   uploadImageBufferToWebp,
 } from '../utils/cloudinary.js';
 import { clearAuthCookie, setAuthCookie, signToken, toSafeUser } from '../utils/jwt.js';
+import { sendWelcomeEmail } from '../utils/mailer.js';
 import { formatZodError } from '../utils/validation.js';
 
 const router = Router();
@@ -124,6 +125,12 @@ router.post('/register', async (req: Request, res: Response, next: NextFunction)
 
     const token = signToken(user);
     setAuthCookie(res, token);
+
+    await sendWelcomeEmail({
+      name: user.name,
+      email: user.email,
+      needsProfileCompletion: !user.profile_completed,
+    });
 
     res.status(201).json({ user: toSafeUser(user) });
   } catch (err) {
@@ -285,6 +292,14 @@ router.post('/google', async (req: Request, res: Response, next: NextFunction): 
 
     const token = signToken(user);
     setAuthCookie(res, token);
+
+    if (isNewUser) {
+      await sendWelcomeEmail({
+        name: user.name,
+        email: user.email,
+        needsProfileCompletion: true,
+      });
+    }
 
     res.json({ user: toSafeUser(user), isNewUser });
   } catch (err) {

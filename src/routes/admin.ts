@@ -1,5 +1,6 @@
 import { Router, type NextFunction, type Request, type Response } from 'express';
 import { z } from 'zod';
+import { env } from '../config/env.js';
 import { query } from '../db/index.js';
 import { verifyRole, verifyToken } from '../middleware/auth.js';
 import {
@@ -15,6 +16,11 @@ import {
 } from '../types/index.js';
 import { expirePendingBookings, parsePositiveIntId } from '../utils/bookings.js';
 import { toSafeUser } from '../utils/jwt.js';
+import {
+  sendAccountUpdateEmail,
+  sendFeatureRequestStatusEmail,
+  sendRequestMessageEmail,
+} from '../utils/mailer.js';
 import { formatZodError } from '../utils/validation.js';
 
 const router = Router();
@@ -189,6 +195,51 @@ router.patch('/users/:id', async (req: Request, res: Response, next: NextFunctio
       return;
     }
 
+    // Send clear account update email for role, block, flag, or feature changes
+    const { role, is_blocked, is_flagged, is_featured, flag_reason } = parsed.data;
+    if (is_blocked !== undefined) {
+      await sendAccountUpdateEmail({
+        userName: updatedUser.name,
+        userEmail: updatedUser.email,
+        subject: is_blocked ? 'Your BookMyTurf account has been blocked' : 'Your BookMyTurf account is active again',
+        title: is_blocked ? 'Account blocked' : 'Account unblocked',
+        intro: is_blocked
+          ? 'An admin temporarily blocked your account. Please contact support if you believe this was a mistake.'
+          : 'Good news — an admin unblocked your account. You can sign in and use BookMyTurf again.',
+      });
+    } else if (is_flagged !== undefined) {
+      await sendAccountUpdateEmail({
+        userName: updatedUser.name,
+        userEmail: updatedUser.email,
+        subject: is_flagged ? 'Important notice about your BookMyTurf account' : 'Flag removed from your BookMyTurf account',
+        title: is_flagged ? 'Your account was flagged' : 'Account flag removed',
+        intro: is_flagged
+          ? 'An admin added a flag to your account. Please review the note below.'
+          : 'An admin removed the flag from your account. Thanks for keeping BookMyTurf awesome!',
+        note: is_flagged ? (flag_reason?.trim() || null) : null,
+      });
+    } else if (role !== undefined) {
+      await sendAccountUpdateEmail({
+        userName: updatedUser.name,
+        userEmail: updatedUser.email,
+        subject: `Your BookMyTurf role is now ${role}`,
+        title: `Account role updated to ${role}`,
+        intro: `An admin updated your BookMyTurf account role to ${role}. Sign in to access your dashboard.`,
+      });
+    } else if (is_featured !== undefined && updatedUser.role === 'owner') {
+      await sendAccountUpdateEmail({
+        userName: updatedUser.name,
+        userEmail: updatedUser.email,
+        subject: is_featured ? 'Your owner profile is now featured!' : 'Your owner profile is no longer featured',
+        title: is_featured ? 'You are spotlighted on the homepage!' : 'Homepage spotlight updated',
+        intro: is_featured
+          ? 'An admin featured your owner profile on the BookMyTurf homepage.'
+          : 'An admin removed your owner profile from the homepage Featured section.',
+        ctaLabel: 'Open BookMyTurf',
+        ctaUrl: `${env.CLIENT_URL}/`,
+      });
+    }
+
     res.json({ user: toSafeUser(updatedUser) });
   } catch (err) {
     next(err);
@@ -254,6 +305,29 @@ router.patch('/turfs/:id/featured', async (req: Request, res: Response, next: Ne
       return;
     }
 
+    const ownerRes = await query<{ name: string; email: string }>(
+      'SELECT name, email FROM users WHERE id = $1',
+      [turf.owner_id]
+    );
+    const owner = ownerRes.rows[0];
+    if (owner) {
+      await sendAccountUpdateEmail({
+        userName: owner.name,
+        userEmail: owner.email,
+        subject: parsed.data.is_featured
+          ? `${turf.name} is now featured on BookMyTurf!`
+          : `${turf.name} was removed from Featured`,
+        title: parsed.data.is_featured
+          ? `${turf.name} is now spotlighted!`
+          : 'Homepage featured update',
+        intro: parsed.data.is_featured
+          ? `An admin added your turf "${turf.name}" to the Featured section on the homepage.`
+          : `An admin removed your turf "${turf.name}" from the homepage Featured section.`,
+        ctaLabel: 'View Homepage',
+        ctaUrl: `${env.CLIENT_URL}/`,
+      });
+    }
+
     res.json({
       turf: {
         ...turf,
@@ -315,8 +389,17 @@ router.patch('/feature-requests/:id', async (req: Request, res: Response, next: 
       owner_id: number;
       turf_id: number | null;
       request_type: 'turf' | 'profile';
+      owner_name: string;
+      owner_email: string;
+      turf_name: string | null;
     }>(
-      'SELECT id, owner_id, turf_id, request_type FROM feature_requests WHERE id = $1',
+      `SELECT fr.id, fr.owner_id, fr.turf_id, fr.request_type,
+              u.name AS owner_name, u.email AS owner_email,
+              t.name AS turf_name
+       FROM feature_requests fr
+       JOIN users u ON u.id = fr.owner_id
+       LEFT JOIN turfs t ON t.id = fr.turf_id
+       WHERE fr.id = $1`,
       [requestId]
     );
     const fr = existingRes.rows[0];
@@ -348,6 +431,20 @@ router.patch('/feature-requests/:id', async (req: Request, res: Response, next: 
         );
       }
     }
+
+    const targetLabel =
+      fr.request_type === 'profile'
+        ? 'Owner Profile Spotlight'
+        : fr.turf_name || 'Turf Listing';
+
+    await sendFeatureRequestStatusEmail({
+      requestId: fr.id,
+      ownerName: fr.owner_name,
+      ownerEmail: fr.owner_email,
+      targetLabel,
+      status: parsed.data.status,
+      adminNote: parsed.data.admin_note?.trim() || null,
+    });
 
     res.json({ request: updatedRes.rows[0] });
   } catch (err) {
@@ -412,11 +509,21 @@ router.post('/feature-requests/:id/messages', async (req: Request, res: Response
   }
 
   try {
-    const existsRes = await query<{ id: number }>(
-      'SELECT id FROM feature_requests WHERE id = $1',
+    const existsRes = await query<{
+      id: number;
+      request_type: 'turf' | 'profile';
+      owner_email: string;
+      turf_name: string | null;
+    }>(
+      `SELECT fr.id, fr.request_type, u.email AS owner_email, t.name AS turf_name
+       FROM feature_requests fr
+       JOIN users u ON u.id = fr.owner_id
+       LEFT JOIN turfs t ON t.id = fr.turf_id
+       WHERE fr.id = $1`,
       [requestId]
     );
-    if (existsRes.rows.length === 0) {
+    const fr = existsRes.rows[0];
+    if (!fr) {
       res.status(404).json({ error: 'Request not found.' });
       return;
     }
@@ -432,6 +539,20 @@ router.post('/feature-requests/:id/messages', async (req: Request, res: Response
       `UPDATE feature_requests SET updated_at = NOW() WHERE id = $1`,
       [requestId]
     );
+
+    const targetLabel =
+      fr.request_type === 'profile'
+        ? 'Owner Profile Spotlight'
+        : fr.turf_name || 'Turf Listing';
+
+    await sendRequestMessageEmail({
+      requestId,
+      senderRole: 'admin',
+      senderName: req.user.name,
+      targetLabel,
+      body: parsed.data.body,
+      ownerEmail: fr.owner_email,
+    });
 
     res.status(201).json({
       message: {

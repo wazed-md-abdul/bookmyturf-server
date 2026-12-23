@@ -13,6 +13,10 @@ import {
   type TurfRow,
 } from '../types/index.js';
 import { expirePendingBookings, formatBookingRow, parsePositiveIntId } from '../utils/bookings.js';
+import {
+  sendFeatureRequestCreatedEmail,
+  sendRequestMessageEmail,
+} from '../utils/mailer.js';
 import { formatZodError } from '../utils/validation.js';
 
 const router = Router();
@@ -190,9 +194,10 @@ router.post('/feature-requests', async (req: Request, res: Response, next: NextF
   const turfId = request_type === 'turf' ? (parsed.data.turf_id ?? null) : null;
 
   try {
+    let targetLabel = 'Owner Profile Spotlight';
     if (request_type === 'turf' && turfId) {
-      const turfRes = await query<{ id: number; owner_id: number }>(
-        'SELECT id, owner_id FROM turfs WHERE id = $1',
+      const turfRes = await query<{ id: number; owner_id: number; name: string }>(
+        'SELECT id, owner_id, name FROM turfs WHERE id = $1',
         [turfId]
       );
       const turf = turfRes.rows[0];
@@ -204,6 +209,7 @@ router.post('/feature-requests', async (req: Request, res: Response, next: NextF
         res.status(403).json({ error: 'You can only request featuring for your own turfs.' });
         return;
       }
+      targetLabel = turf.name;
     }
 
     // Avoid duplicate pending requests for the exact same turf or profile
@@ -239,6 +245,15 @@ router.post('/feature-requests', async (req: Request, res: Response, next: NextF
        VALUES ($1, $2, 'owner', $3)`,
       [requestRow.id, req.user.id, message]
     );
+
+    await sendFeatureRequestCreatedEmail({
+      requestId: requestRow.id,
+      ownerName: req.user.name,
+      ownerEmail: req.user.email,
+      requestType: request_type,
+      targetLabel,
+      message,
+    });
 
     res.status(201).json({ request: requestRow });
   } catch (err) {
@@ -313,8 +328,15 @@ router.post('/feature-requests/:id/messages', async (req: Request, res: Response
   }
 
   try {
-    const ownerCheck = await query<{ owner_id: number }>(
-      'SELECT owner_id FROM feature_requests WHERE id = $1',
+    const ownerCheck = await query<{
+      owner_id: number;
+      request_type: 'turf' | 'profile';
+      turf_name: string | null;
+    }>(
+      `SELECT fr.owner_id, fr.request_type, t.name AS turf_name
+       FROM feature_requests fr
+       LEFT JOIN turfs t ON t.id = fr.turf_id
+       WHERE fr.id = $1`,
       [requestId]
     );
     const fr = ownerCheck.rows[0];
@@ -338,6 +360,19 @@ router.post('/feature-requests/:id/messages', async (req: Request, res: Response
       `UPDATE feature_requests SET updated_at = NOW() WHERE id = $1`,
       [requestId]
     );
+
+    const targetLabel =
+      fr.request_type === 'profile'
+        ? 'Owner Profile Spotlight'
+        : fr.turf_name || 'Turf Listing';
+
+    await sendRequestMessageEmail({
+      requestId,
+      senderRole: 'owner',
+      senderName: req.user.name,
+      targetLabel,
+      body: parsed.data.body,
+    });
 
     res.status(201).json({
       message: {

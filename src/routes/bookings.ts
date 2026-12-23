@@ -7,9 +7,14 @@ import { BOOKING_STATUSES, type BookingRow, type BookingStatus } from '../types/
 import {
   expirePendingBookings,
   formatBookingRow,
+  formatHourLabel,
   isValidCalendarDate,
   parsePositiveIntId,
 } from '../utils/bookings.js';
+import {
+  sendBookingCreatedEmails,
+  sendBookingStatusEmail,
+} from '../utils/mailer.js';
 import { formatZodError } from '../utils/validation.js';
 
 const router = Router();
@@ -62,10 +67,14 @@ router.post('/', verifyToken, verifyRole('player'), async (req: Request, res: Re
       price_per_hour: string;
       open_hour: number;
       close_hour: number;
+      owner_name: string;
+      owner_email: string;
     }>(
-      `SELECT id, name, area, price_per_hour, open_hour, close_hour
-       FROM turfs
-       WHERE id = $1`,
+      `SELECT t.id, t.name, t.area, t.price_per_hour, t.open_hour, t.close_hour,
+              u.name AS owner_name, u.email AS owner_email
+       FROM turfs t
+       JOIN users u ON u.id = t.owner_id
+       WHERE t.id = $1`,
       [turf_id]
     );
 
@@ -97,6 +106,19 @@ router.post('/', verifyToken, verifyRole('player'), async (req: Request, res: Re
       res.status(500).json({ error: 'Failed to create booking.' });
       return;
     }
+
+    await sendBookingCreatedEmails({
+      bookingId: inserted.id,
+      turfName: turf.name,
+      turfArea: turf.area,
+      date,
+      slotLabel: formatHourLabel(hour),
+      amount,
+      playerName: req.user.name,
+      playerEmail: req.user.email,
+      ownerName: turf.owner_name,
+      ownerEmail: turf.owner_email,
+    });
 
     res.status(201).json({
       booking: {
@@ -201,11 +223,24 @@ router.patch('/:id', verifyToken, async (req: Request, res: Response, next: Next
       turf_id: number;
       player_id: number;
       status: BookingStatus;
+      date: string;
+      hour: number;
+      turf_name: string;
+      turf_area: string;
       owner_id: number;
+      owner_name: string;
+      owner_email: string;
+      player_name: string;
+      player_email: string;
     }>(
-      `SELECT b.id, b.turf_id, b.player_id, b.status, t.owner_id
+      `SELECT b.id, b.turf_id, b.player_id, b.status, b.date::text AS date, b.hour,
+              t.name AS turf_name, t.area AS turf_area,
+              t.owner_id, owner.name AS owner_name, owner.email AS owner_email,
+              buyer.name AS player_name, buyer.email AS player_email
        FROM bookings b
        JOIN turfs t ON t.id = b.turf_id
+       JOIN users owner ON owner.id = t.owner_id
+       JOIN users buyer ON buyer.id = b.player_id
        WHERE b.id = $1`,
       [bookingId]
     );
@@ -275,6 +310,21 @@ router.patch('/:id', verifyToken, async (req: Request, res: Response, next: Next
       return;
     }
 
+    if (nextStatus === 'Approved' || nextStatus === 'Completed' || nextStatus === 'Cancelled') {
+      await sendBookingStatusEmail({
+        bookingId: booking.id,
+        status: nextStatus,
+        turfName: booking.turf_name,
+        turfArea: booking.turf_area,
+        date: booking.date,
+        slotLabel: formatHourLabel(booking.hour),
+        playerName: booking.player_name,
+        playerEmail: booking.player_email,
+        ownerName: booking.owner_name,
+        ownerEmail: booking.owner_email,
+      });
+    }
+
     res.json({ booking: formatBookingRow(updatedRow) });
   } catch (err) {
     next(err);
@@ -297,10 +347,28 @@ router.delete('/:id', verifyToken, async (req: Request, res: Response, next: Nex
   try {
     await expirePendingBookings();
 
-    const result = await query<{ id: number; player_id: number; status: BookingStatus }>(
-      `SELECT id, player_id, status
-       FROM bookings
-       WHERE id = $1`,
+    const result = await query<{
+      id: number;
+      player_id: number;
+      status: BookingStatus;
+      date: string;
+      hour: number;
+      turf_name: string;
+      turf_area: string;
+      owner_name: string;
+      owner_email: string;
+      player_name: string;
+      player_email: string;
+    }>(
+      `SELECT b.id, b.player_id, b.status, b.date::text AS date, b.hour,
+              t.name AS turf_name, t.area AS turf_area,
+              owner.name AS owner_name, owner.email AS owner_email,
+              buyer.name AS player_name, buyer.email AS player_email
+       FROM bookings b
+       JOIN turfs t ON t.id = b.turf_id
+       JOIN users owner ON owner.id = t.owner_id
+       JOIN users buyer ON buyer.id = b.player_id
+       WHERE b.id = $1`,
       [bookingId]
     );
 
@@ -337,6 +405,19 @@ router.delete('/:id', verifyToken, async (req: Request, res: Response, next: Nex
       res.status(404).json({ error: 'Booking not found.' });
       return;
     }
+
+    await sendBookingStatusEmail({
+      bookingId: booking.id,
+      status: 'Cancelled',
+      turfName: booking.turf_name,
+      turfArea: booking.turf_area,
+      date: booking.date,
+      slotLabel: formatHourLabel(booking.hour),
+      playerName: booking.player_name,
+      playerEmail: booking.player_email,
+      ownerName: booking.owner_name,
+      ownerEmail: booking.owner_email,
+    });
 
     res.json({
       message: 'Booking cancelled successfully.',
