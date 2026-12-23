@@ -82,6 +82,9 @@ export interface TurfRow {
   close_hour: number;
   description: string;
   image_url: string | null;
+  location_address?: string | null;
+  latitude?: string | number | null;
+  longitude?: string | number | null;
   is_featured?: boolean;
   featured_at?: Date | null;
   created_at: Date;
@@ -108,6 +111,9 @@ export interface TurfDTO {
   close_hour: number;
   description: string;
   image_url: string | null;
+  location_address: string | null;
+  latitude: number | null;
+  longitude: number | null;
   images?: TurfImageDTO[];
   is_featured: boolean;
   featured_at: Date | null;

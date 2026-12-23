@@ -62,6 +62,17 @@ const listTurfsQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(50).default(12),
 });
 
+const optionalCoordSchema = (min: number, max: number, label: string) =>
+  z.preprocess(
+    (value) => (value === '' || value === undefined ? null : value),
+    z.coerce
+      .number()
+      .finite(`${label} must be a valid number`)
+      .min(min, `${label} must be between ${min} and ${max}`)
+      .max(max, `${label} must be between ${min} and ${max}`)
+      .nullable()
+  );
+
 const createTurfSchema = z
   .object({
     name: z.string().trim().min(2, 'Name must be at least 2 characters').max(150),
@@ -72,11 +83,23 @@ const createTurfSchema = z
     close_hour: z.coerce.number().int().min(1).max(24),
     description: z.string().trim().max(2000).optional().default(''),
     image_url: safeImageUrlSchema.nullable().optional().default(null),
+    location_address: z.string().trim().max(300).nullable().optional().default(null),
+    latitude: optionalCoordSchema(-90, 90, 'Latitude').optional().default(null),
+    longitude: optionalCoordSchema(-180, 180, 'Longitude').optional().default(null),
   })
   .refine((data) => data.close_hour > data.open_hour, {
     message: 'close_hour must be greater than open_hour',
     path: ['close_hour'],
-  });
+  })
+  .refine(
+    (data) =>
+      (data.latitude === null && data.longitude === null) ||
+      (data.latitude !== null && data.longitude !== null),
+    {
+      message: 'Provide both latitude and longitude, or leave both empty.',
+      path: ['latitude'],
+    }
+  );
 
 const updateTurfSchema = z
   .object({
@@ -88,6 +111,9 @@ const updateTurfSchema = z
     close_hour: z.coerce.number().int().min(1).max(24).optional(),
     description: z.string().trim().max(2000).optional(),
     image_url: safeImageUrlSchema.nullable().optional(),
+    location_address: z.string().trim().max(300).nullable().optional(),
+    latitude: optionalCoordSchema(-90, 90, 'Latitude').optional(),
+    longitude: optionalCoordSchema(-180, 180, 'Longitude').optional(),
   })
   .refine((data) => Object.keys(data).length > 0, {
     message: 'Provide at least one field to update',
@@ -105,6 +131,9 @@ const UPDATABLE_COLUMNS: Record<UpdatableField, string> = {
   close_hour: 'close_hour',
   description: 'description',
   image_url: 'image_url',
+  location_address: 'location_address',
+  latitude: 'latitude',
+  longitude: 'longitude',
 };
 
 function escapeLike(text: string): string {
@@ -158,6 +187,15 @@ function formatTurf(row: TurfRow): TurfDTO {
     close_hour: row.close_hour,
     description: row.description,
     image_url: row.image_url,
+    location_address: row.location_address ?? null,
+    latitude:
+      row.latitude === null || row.latitude === undefined
+        ? null
+        : Number(row.latitude),
+    longitude:
+      row.longitude === null || row.longitude === undefined
+        ? null
+        : Number(row.longitude),
     is_featured: Boolean(row.is_featured),
     featured_at: row.featured_at ?? null,
     created_at: row.created_at,
@@ -292,7 +330,8 @@ router.get('/:id', async (req: Request, res: Response, next: NextFunction): Prom
     const result = await query<TurfRow>(
       `SELECT t.id, t.owner_id, u.name AS owner_name, t.name, t.area, t.size,
               t.price_per_hour, t.open_hour, t.close_hour, t.description,
-              t.image_url, t.is_featured, t.featured_at, t.created_at
+              t.image_url, t.location_address, t.latitude, t.longitude,
+              t.is_featured, t.featured_at, t.created_at
        FROM turfs t
        JOIN users u ON u.id = t.owner_id
        WHERE t.id = $1`,
@@ -405,16 +444,27 @@ router.post(
       return;
     }
 
-    const { name, area, size, price_per_hour, open_hour, close_hour, description, image_url } =
-      parsed.data;
+    const {
+      name,
+      area,
+      size,
+      price_per_hour,
+      open_hour,
+      close_hour,
+      description,
+      image_url,
+      location_address,
+      latitude,
+      longitude,
+    } = parsed.data;
 
     try {
       const result = await query<TurfRow>(
         `INSERT INTO turfs
-           (owner_id, name, area, size, price_per_hour, open_hour, close_hour, description, image_url)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+           (owner_id, name, area, size, price_per_hour, open_hour, close_hour, description, image_url, location_address, latitude, longitude)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
          RETURNING id, owner_id, name, area, size, price_per_hour, open_hour, close_hour,
-                   description, image_url, created_at`,
+                   description, image_url, location_address, latitude, longitude, created_at`,
         [
           req.user.id,
           name,
@@ -425,6 +475,9 @@ router.post(
           close_hour,
           description,
           image_url,
+          location_address || null,
+          latitude,
+          longitude,
         ]
       );
 
@@ -520,7 +573,7 @@ router.patch(
          SET ${updates.join(', ')}
          WHERE id = $${idIdx}
          RETURNING id, owner_id, name, area, size, price_per_hour, open_hour, close_hour,
-                   description, image_url, created_at`,
+                   description, image_url, location_address, latitude, longitude, created_at`,
         params
       );
 

@@ -57,6 +57,9 @@ CREATE TABLE IF NOT EXISTS turfs (
 
 ALTER TABLE turfs ADD COLUMN IF NOT EXISTS is_featured BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE turfs ADD COLUMN IF NOT EXISTS featured_at TIMESTAMPTZ;
+ALTER TABLE turfs ADD COLUMN IF NOT EXISTS location_address TEXT;
+ALTER TABLE turfs ADD COLUMN IF NOT EXISTS latitude NUMERIC(9, 6);
+ALTER TABLE turfs ADD COLUMN IF NOT EXISTS longitude NUMERIC(9, 6);
 
 -- Multiple ordered turf images stored in Cloudinary (auto-converted to WebP)
 CREATE TABLE IF NOT EXISTS turf_images (

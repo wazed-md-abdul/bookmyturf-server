@@ -108,7 +108,8 @@ router.get('/turfs', async (req: Request, res: Response, next: NextFunction): Pr
   try {
     const result = await query<TurfRow>(
       `SELECT id, owner_id, name, area, size, price_per_hour, open_hour, close_hour,
-              description, image_url, is_featured, featured_at, created_at
+              description, image_url, location_address, latitude, longitude,
+              is_featured, featured_at, created_at
        FROM turfs
        WHERE owner_id = $1
        ORDER BY created_at DESC, id DESC`,
@@ -137,6 +138,15 @@ router.get('/turfs', async (req: Request, res: Response, next: NextFunction): Pr
       turfs: result.rows.map((row) => ({
         ...row,
         price_per_hour: Number(row.price_per_hour),
+        location_address: row.location_address ?? null,
+        latitude:
+          row.latitude === null || row.latitude === undefined
+            ? null
+            : Number(row.latitude),
+        longitude:
+          row.longitude === null || row.longitude === undefined
+            ? null
+            : Number(row.longitude),
         is_featured: Boolean(row.is_featured),
         featured_at: row.featured_at ?? null,
         images: imagesByTurf.get(row.id) ?? [],
